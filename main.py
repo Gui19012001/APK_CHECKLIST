@@ -2094,6 +2094,23 @@ class ChecklistScreen(BaseScreen):
             # e dispara "Invalid instance of android/net/Uri passed for a java/lang/String"
             uri_parcelable = cast("android.os.Parcelable", uri)
             intent.putExtra("output", uri_parcelable)
+
+            # Concede permissão de escrita na URI para TODOS os apps de câmera.
+            # Sem isso, a câmera Samsung não grava na URI e devolve RESULT_CANCELED
+            # mesmo com a foto tirada.
+            try:
+                pm = ctx.getPackageManager()
+                resolvidos = pm.queryIntentActivities(intent, 0)
+                for i in range(resolvidos.size()):
+                    info = resolvidos.get(i)
+                    pacote_cam = info.activityInfo.packageName
+                    ctx.grantUriPermission(
+                        pacote_cam,
+                        uri,
+                        Intent.FLAG_GRANT_WRITE_URI_PERMISSION | Intent.FLAG_GRANT_READ_URI_PERMISSION,
+                    )
+            except Exception:
+                pass
             intent.addFlags(Intent.FLAG_GRANT_WRITE_URI_PERMISSION)
             intent.addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION)
 
@@ -2170,6 +2187,26 @@ class ChecklistScreen(BaseScreen):
         except Exception:
             pass
 
+    def _uri_camera_tem_dados(self, uri):
+        """Confere se a câmera realmente gravou bytes na URI do MediaStore."""
+        try:
+            from jnius import autoclass
+            PythonActivity = autoclass("org.kivy.android.PythonActivity")
+            resolver = PythonActivity.mActivity.getContentResolver()
+            entrada = resolver.openInputStream(uri)
+            if entrada is None:
+                return False
+            try:
+                primeiro = entrada.read()
+                return primeiro is not None and int(primeiro) >= 0
+            finally:
+                try:
+                    entrada.close()
+                except Exception:
+                    pass
+        except Exception:
+            return False
+
     def _on_camera_activity_result(self, request_code, result_code, intent):
         try:
             if int(request_code) != int(getattr(self, "_camera_request_code", -1)):
@@ -2194,7 +2231,13 @@ class ChecklistScreen(BaseScreen):
             uri = getattr(self, "_camera_content_uri", None)
             destino = getattr(self, "_camera_output_path", "") or self._foto_pendente_path
 
-            if not resultado_ok:
+            # Algumas câmeras (Samsung) devolvem RESULT_CANCELED mesmo com a foto
+            # tirada e gravada na URI. Se a URI tem dados, trata como sucesso.
+            foto_gravada = resultado_ok
+            if not foto_gravada and uri is not None:
+                foto_gravada = self._uri_camera_tem_dados(uri)
+
+            if not foto_gravada:
                 # Usuário cancelou — limpa a URI pendente e avisa
                 if uri is not None:
                     try:
