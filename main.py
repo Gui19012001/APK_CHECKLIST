@@ -1,7 +1,3 @@
-# APK CHECKLIST DE REVISÃO - MANGA / PNM / MOLA / EIXO
-# Mantém a lógica do Streamlit: busca apontamentos do dia por linha, remove os já revisados,
-# mostra pendentes em ordem e salva o checklist no Supabase.
-
 import os
 import json
 import re
@@ -814,7 +810,7 @@ PERGUNTAS_MANGA_PNM_BASE = [
     "Tampa do cubo correta, livre de avarias e pintura nos critérios? As tampas dos cubos dos ambos os lados são iguais?",
     "Pintura do eixo livre de oxidação, isento de escorrimento, pontos sem tinta e camada conforme padrão?",
     "Os cordões de solda do eixo estão conformes?",
-    "As caixas estão corretas? Escreva qual o modelo:",
+    "As caixas estão corretas? Escreva qual o modelo (EX: 1-SUSP LAT):",
     "As porcas da bolsa dos suspensores estão devidamente assentadas e apertadas?",
     "Etiqueta Téc. pede suspensor?",
     "Etiqueta Téc. pede Suporte da Bolsa?",
