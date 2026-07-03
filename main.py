@@ -2040,7 +2040,7 @@ class ChecklistScreen(BaseScreen):
         e pode ser anexada no PDF sem Permission denied.
         """
         try:
-            from jnius import autoclass
+            from jnius import autoclass, cast
             from android import activity
 
             PythonActivity = autoclass("org.kivy.android.PythonActivity")
@@ -2090,7 +2090,10 @@ class ChecklistScreen(BaseScreen):
             # ACTION_IMAGE_CAPTURE e EXTRA_OUTPUT via string literal evita problema de acesso
             # a atributos estaticos da classe pai MediaStore via jnius
             intent = Intent("android.media.action.IMAGE_CAPTURE")
-            intent.putExtra("output", uri)
+            # cast para Parcelable: sem isso o jnius escolhe putExtra(String, String)
+            # e dispara "Invalid instance of android/net/Uri passed for a java/lang/String"
+            uri_parcelable = cast("android.os.Parcelable", uri)
+            intent.putExtra("output", uri_parcelable)
             intent.addFlags(Intent.FLAG_GRANT_WRITE_URI_PERMISSION)
             intent.addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION)
 
