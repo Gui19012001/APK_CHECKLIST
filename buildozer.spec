@@ -14,7 +14,8 @@ requirements = python3,kivy,requests,tzdata,pillow,plyer,urllib3,chardet,idna,ce
 orientation = portrait
 fullscreen = 0
 
-android.permissions = INTERNET,CAMERA,READ_EXTERNAL_STORAGE,WRITE_EXTERNAL_STORAGE
+android.permissions = INTERNET,CAMERA,READ_EXTERNAL_STORAGE,WRITE_EXTERNAL_STORAGE,READ_MEDIA_IMAGES
+android.features = android.hardware.camera,android.hardware.camera.autofocus
 android.api = 34
 android.minapi = 24
 android.ndk = 25b
