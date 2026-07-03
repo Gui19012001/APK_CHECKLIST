@@ -2047,8 +2047,8 @@ class ChecklistScreen(BaseScreen):
             Intent = autoclass("android.content.Intent")
             ContentValues = autoclass("android.content.ContentValues")
             BuildVersion = autoclass("android.os.Build$VERSION")
-            # Classe aninhada MediaStore.Images.Media precisa ser importada com $ no jnius
-            MediaImagesMedia = autoclass("android.provider.MediaStore$Images$Media")
+            Uri = autoclass("android.net.Uri")
+            Integer = autoclass("java.lang.Integer")
 
             ctx = PythonActivity.mActivity
             resolver = ctx.getContentResolver()
@@ -2063,18 +2063,23 @@ class ChecklistScreen(BaseScreen):
                 pass
 
             display_name = destino.name
+            # Nomes de colunas como string literal — o acesso a campos estáticos de
+            # classes aninhadas (MediaStore$Images$Media) via jnius dispara
+            # DatabaseUtils.readExceptionFromParcel em alguns tablets.
             values = ContentValues()
-            values.put(MediaImagesMedia.DISPLAY_NAME, display_name)
-            values.put(MediaImagesMedia.MIME_TYPE, "image/jpeg")
+            values.put("_display_name", display_name)
+            values.put("mime_type", "image/jpeg")
 
             if sdk_int >= 29:
                 try:
-                    values.put(MediaImagesMedia.RELATIVE_PATH, "Pictures/Checklists")
-                    values.put(MediaImagesMedia.IS_PENDING, 1)
+                    values.put("relative_path", "Pictures/Checklists")
+                    # Integer explícito resolve a ambiguidade de overload do put()
+                    values.put("is_pending", Integer(1))
                 except Exception:
                     pass
 
-            uri = resolver.insert(MediaImagesMedia.EXTERNAL_CONTENT_URI, values)
+            uri_externo = Uri.parse("content://media/external/images/media")
+            uri = resolver.insert(uri_externo, values)
             if uri is None:
                 raise RuntimeError("MediaStore nao retornou URI — verifique permissao CAMERA.")
 
@@ -2153,11 +2158,11 @@ class ChecklistScreen(BaseScreen):
             from jnius import autoclass
             PythonActivity = autoclass("org.kivy.android.PythonActivity")
             ContentValues = autoclass("android.content.ContentValues")
-            MediaImagesMedia = autoclass("android.provider.MediaStore$Images$Media")
             BuildVersion = autoclass("android.os.Build$VERSION")
+            Integer = autoclass("java.lang.Integer")
             if int(BuildVersion.SDK_INT) >= 29:
                 values = ContentValues()
-                values.put(MediaImagesMedia.IS_PENDING, 0)
+                values.put("is_pending", Integer(0))
                 PythonActivity.mActivity.getContentResolver().update(uri, values, None, None)
         except Exception:
             pass
