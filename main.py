@@ -2033,86 +2033,33 @@ class ChecklistScreen(BaseScreen):
 
     def _abrir_camera_nativa_android(self, arquivo_path):
         """
-        Abre a câmera LOCAL/NATIVA do Android usando MediaStore.
+        Abre a câmera LOCAL/NATIVA do Android SEM passar EXTRA_OUTPUT.
 
-        Não usa a câmera do Kivy. A imagem é capturada em uma URI pública temporária
-        da câmera e depois copiada para `arquivo_path`, que fica na pasta privada do app
-        e pode ser anexada no PDF sem Permission denied.
+        Passar uma URI de saída fazia a câmera Samsung devolver RESULT_CANCELED
+        mesmo com a foto tirada. Agora a câmera salva a foto onde ela quiser
+        (galeria/DCIM) e, no retorno, o app localiza a foto mais recente tirada
+        depois da abertura da câmera e copia para a pasta privada usada no PDF.
         """
         try:
-            from jnius import autoclass, cast
+            from jnius import autoclass
             from android import activity
 
             PythonActivity = autoclass("org.kivy.android.PythonActivity")
             Intent = autoclass("android.content.Intent")
-            ContentValues = autoclass("android.content.ContentValues")
-            BuildVersion = autoclass("android.os.Build$VERSION")
-            Uri = autoclass("android.net.Uri")
-            Integer = autoclass("java.lang.Integer")
 
             ctx = PythonActivity.mActivity
-            resolver = ctx.getContentResolver()
 
             destino = Path(arquivo_path)
             destino.parent.mkdir(parents=True, exist_ok=True)
 
-            sdk_int = 0
-            try:
-                sdk_int = int(BuildVersion.SDK_INT)
-            except Exception:
-                pass
-
-            display_name = destino.name
-            # Nomes de colunas como string literal — o acesso a campos estáticos de
-            # classes aninhadas (MediaStore$Images$Media) via jnius dispara
-            # DatabaseUtils.readExceptionFromParcel em alguns tablets.
-            values = ContentValues()
-            values.put("_display_name", display_name)
-            values.put("mime_type", "image/jpeg")
-
-            if sdk_int >= 29:
-                try:
-                    values.put("relative_path", "Pictures/Checklists")
-                    # Integer explícito resolve a ambiguidade de overload do put()
-                    values.put("is_pending", Integer(1))
-                except Exception:
-                    pass
-
-            uri_externo = Uri.parse("content://media/external/images/media")
-            uri = resolver.insert(uri_externo, values)
-            if uri is None:
-                raise RuntimeError("MediaStore nao retornou URI — verifique permissao CAMERA.")
-
-            self._camera_content_uri = uri
+            self._camera_content_uri = None
             self._camera_output_path = str(destino)
             self._foto_pendente_path = str(destino)
+            # Marca o momento da abertura para achar a foto nova depois (em segundos,
+            # mesma unidade da coluna date_added do MediaStore).
+            self._camera_abertura_ts = int(time.time())
 
-            # ACTION_IMAGE_CAPTURE e EXTRA_OUTPUT via string literal evita problema de acesso
-            # a atributos estaticos da classe pai MediaStore via jnius
             intent = Intent("android.media.action.IMAGE_CAPTURE")
-            # cast para Parcelable: sem isso o jnius escolhe putExtra(String, String)
-            # e dispara "Invalid instance of android/net/Uri passed for a java/lang/String"
-            uri_parcelable = cast("android.os.Parcelable", uri)
-            intent.putExtra("output", uri_parcelable)
-
-            # Concede permissão de escrita na URI para TODOS os apps de câmera.
-            # Sem isso, a câmera Samsung não grava na URI e devolve RESULT_CANCELED
-            # mesmo com a foto tirada.
-            try:
-                pm = ctx.getPackageManager()
-                resolvidos = pm.queryIntentActivities(intent, 0)
-                for i in range(resolvidos.size()):
-                    info = resolvidos.get(i)
-                    pacote_cam = info.activityInfo.packageName
-                    ctx.grantUriPermission(
-                        pacote_cam,
-                        uri,
-                        Intent.FLAG_GRANT_WRITE_URI_PERMISSION | Intent.FLAG_GRANT_READ_URI_PERMISSION,
-                    )
-            except Exception:
-                pass
-            intent.addFlags(Intent.FLAG_GRANT_WRITE_URI_PERMISSION)
-            intent.addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION)
 
             self._camera_request_code = 7813
             try:
@@ -2132,6 +2079,43 @@ class ChecklistScreen(BaseScreen):
                 pass
             self._ultimo_erro_camera_nativa = f"Falha ao abrir câmera nativa do tablet: {e}"
             return False
+
+    def _buscar_foto_recente_android(self):
+        """
+        Busca no MediaStore a foto mais recente tirada depois que a câmera abriu.
+        Retorna a content:// URI da imagem ou None.
+        """
+        try:
+            from jnius import autoclass
+            PythonActivity = autoclass("org.kivy.android.PythonActivity")
+            Uri = autoclass("android.net.Uri")
+
+            resolver = PythonActivity.mActivity.getContentResolver()
+            base_uri = Uri.parse("content://media/external/images/media")
+            desde = int(getattr(self, "_camera_abertura_ts", 0)) - 5
+
+            cursor = resolver.query(
+                base_uri,
+                ["_id", "date_added"],
+                "date_added>=?",
+                [str(desde)],
+                "date_added DESC",
+            )
+            if cursor is None:
+                return None
+            try:
+                if cursor.moveToFirst():
+                    idx = cursor.getColumnIndex("_id")
+                    foto_id = cursor.getLong(idx)
+                    return Uri.parse(f"content://media/external/images/media/{foto_id}")
+            finally:
+                try:
+                    cursor.close()
+                except Exception:
+                    pass
+        except Exception:
+            pass
+        return None
 
     def _copiar_uri_android_para_arquivo(self, uri, destino_path):
         """Copia a foto capturada via MediaStore para a pasta privada do app."""
@@ -2227,34 +2211,31 @@ class ChecklistScreen(BaseScreen):
         except Exception:
             resultado_ok = True  # em caso de dúvida, tenta processar
 
-        def finalizar_resultado(_dt):
-            uri = getattr(self, "_camera_content_uri", None)
+        def finalizar_resultado(_dt, tentativa=0):
             destino = getattr(self, "_camera_output_path", "") or self._foto_pendente_path
 
-            # Algumas câmeras (Samsung) devolvem RESULT_CANCELED mesmo com a foto
-            # tirada e gravada na URI. Se a URI tem dados, trata como sucesso.
-            foto_gravada = resultado_ok
-            if not foto_gravada and uri is not None:
-                foto_gravada = self._uri_camera_tem_dados(uri)
+            # A câmera salvou a foto na galeria dela. Busca a imagem mais recente
+            # registrada no MediaStore desde a abertura da câmera.
+            uri = self._buscar_foto_recente_android()
 
-            if not foto_gravada:
-                # Usuário cancelou — limpa a URI pendente e avisa
-                if uri is not None:
-                    try:
-                        from jnius import autoclass
-                        PythonActivity = autoclass("org.kivy.android.PythonActivity")
-                        PythonActivity.mActivity.getContentResolver().delete(uri, None, None)
-                    except Exception:
-                        pass
-                self.set_status("Foto cancelada. Clique em 'Abrir câmera do tablet' para tentar novamente.")
+            if uri is None:
+                # O MediaStore pode demorar alguns segundos para indexar a foto.
+                # Tenta de novo algumas vezes antes de considerar cancelado.
+                if tentativa < 4:
+                    self.set_status("Procurando a foto tirada na galeria do tablet...")
+                    Clock.schedule_once(lambda dt: finalizar_resultado(dt, tentativa + 1), 1.2)
+                    return
+                if not resultado_ok:
+                    self.set_status("Foto cancelada. Clique em 'Abrir câmera do tablet' para tentar novamente.")
+                else:
+                    self.set_status(
+                        "A câmera fechou, mas a foto não foi encontrada na galeria. "
+                        "Tire a foto novamente e confirme no app da câmera."
+                    )
                 return
 
             try:
-                if uri is not None:
-                    self._liberar_uri_camera_android(uri)
-                    self._copiar_uri_android_para_arquivo(uri, destino)
-                    self._finalizar_foto_nativa(destino)
-                    return
+                self._copiar_uri_android_para_arquivo(uri, destino)
                 self._finalizar_foto_nativa(destino)
             except Exception as exc:
                 self.set_status(
@@ -2262,7 +2243,7 @@ class ChecklistScreen(BaseScreen):
                     f"Detalhe: {exc}"
                 )
 
-        Clock.schedule_once(finalizar_resultado, 0)
+        Clock.schedule_once(finalizar_resultado, 0.6)
 
     def _abrir_camera_kivy_popup(self, item):
         """
