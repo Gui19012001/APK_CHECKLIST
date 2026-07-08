@@ -1922,11 +1922,14 @@ class ChecklistScreen(BaseScreen):
         item = app.item_atual or {}
 
         try:
-            pasta = pasta_fotos_camera_nativa_segura(item)
+            # Mesma pasta pública da versão que funcionava: a câmera nativa grava aqui.
+            pasta = pasta_fotos_local(item)
             arquivo = pasta / nome_foto_local(item)
             self._foto_pendente_path = str(arquivo)
             self._camera_output_path = str(arquivo)
             self._camera_content_uri = None
+            # Cópia privada que o gerador de PDF sempre consegue ler.
+            self._foto_pdf_path = str(pasta_fotos_privada_app(item) / arquivo.name)
         except Exception as e:
             self.set_status(f"Erro ao preparar pasta da foto: {e}")
             return
@@ -1955,6 +1958,20 @@ class ChecklistScreen(BaseScreen):
                     return
 
                 def _abrir(_dt):
+                    # 1) Plyer — o caminho que sempre abriu a câmera neste tablet.
+                    if native_camera is not None:
+                        try:
+                            self._camera_abertura_ts = int(time.time())
+                            native_camera.take_picture(
+                                filename=self._foto_pendente_path,
+                                on_complete=self._foto_nativa_concluida,
+                            )
+                            self.set_status("Câmera nativa aberta. Tire a foto e confirme no app da câmera.")
+                            return
+                        except Exception as e:
+                            self.set_status(f"Câmera nativa via Plyer falhou. Tentando alternativa. Detalhe: {e}")
+
+                    # 2) Fallback: Intent direto sem EXTRA_OUTPUT (busca foto na galeria).
                     try:
                         if self._abrir_camera_nativa_android(self._foto_pendente_path):
                             return
@@ -1988,36 +2005,72 @@ class ChecklistScreen(BaseScreen):
         # Callback pode vir fora da thread principal.
         Clock.schedule_once(lambda dt: self._finalizar_foto_nativa(filename), 0)
 
-    def _finalizar_foto_nativa(self, filename=None):
+    def _finalizar_foto_nativa(self, filename=None, tentativa=0):
+        """
+        Anexa a foto tirada pela câmera nativa ao checklist.
+
+        A câmera grava na pasta pública; este método garante uma cópia legível na
+        pasta privada do app (a que o gerador de PDF sempre consegue abrir). Se o
+        arquivo público não puder ser lido diretamente (scoped storage), recupera a
+        imagem pelo MediaStore.
+        """
         caminho = _normaliza_codigo(filename) or getattr(self, "_camera_output_path", "") or self._foto_pendente_path
         if caminho.startswith("content://"):
             caminho = getattr(self, "_camera_output_path", "") or self._foto_pendente_path
 
         arquivo = Path(caminho)
-        if not arquivo.exists() or arquivo.stat().st_size <= 0:
+        destino_pdf = Path(getattr(self, "_foto_pdf_path", "") or caminho)
+        anexado = None
+
+        # 1) Tenta ler o arquivo público diretamente e copiar para a pasta privada.
+        if _arquivo_liberado_para_leitura(arquivo):
+            try:
+                destino_pdf.parent.mkdir(parents=True, exist_ok=True)
+                if str(destino_pdf) != str(arquivo):
+                    destino_pdf.write_bytes(arquivo.read_bytes())
+                anexado = destino_pdf
+            except Exception:
+                anexado = None
+
+        # 2) Leitura direta falhou (Permission denied) — recupera pelo MediaStore.
+        if anexado is None and platform == "android":
+            uri = self._buscar_foto_recente_android()
+            if uri is not None:
+                try:
+                    self._copiar_uri_android_para_arquivo(uri, str(destino_pdf))
+                    anexado = destino_pdf
+                except Exception:
+                    anexado = None
+
+        if anexado is None:
+            # A câmera/MediaStore pode demorar alguns segundos para gravar/indexar.
+            if tentativa < 4:
+                self.set_status("Processando a foto tirada...")
+                Clock.schedule_once(lambda dt: self._finalizar_foto_nativa(filename, tentativa + 1), 1.2)
+                return
             self.set_status(
-                "Foto não foi anexada. A câmera abriu, mas o arquivo final não foi gerado. "
+                "Foto não foi anexada. A câmera abriu, mas o app não conseguiu ler a foto. "
                 "Tire a foto novamente e confirme no app da câmera."
             )
             return
 
         try:
-            self._normalizar_foto_pos_camera(arquivo)
+            self._normalizar_foto_pos_camera(anexado)
         except Exception:
             # Não bloqueia o fluxo se a normalização falhar.
             pass
 
-        if not _arquivo_liberado_para_leitura(arquivo):
+        if not _arquivo_liberado_para_leitura(anexado):
             self.set_status(
                 "Foto salva, mas o app não conseguiu liberar a leitura para o PDF. "
-                "Tire a foto novamente; ela precisa ficar na pasta privada do app."
+                "Tire a foto novamente."
             )
             return
 
-        self.foto_local_path = str(arquivo)
+        self.foto_local_path = str(anexado)
         if self.lbl_foto:
-            self.lbl_foto.text = f"Foto anexada ao PDF\n{arquivo}"
-        self.set_status(f"Foto anexada ao PDF pela câmera nativa do tablet: {arquivo.name}")
+            self.lbl_foto.text = f"Foto anexada ao PDF\n{anexado}"
+        self.set_status(f"Foto anexada ao PDF pela câmera nativa do tablet: {anexado.name}")
 
     def _normalizar_foto_pos_camera(self, arquivo):
         """Aplica orientação EXIF da câmera nativa sem reduzir qualidade perceptível."""
