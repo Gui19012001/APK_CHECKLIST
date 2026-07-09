@@ -1913,81 +1913,24 @@ class ChecklistScreen(BaseScreen):
 
     def abrir_camera(self):
         """
-        Abre a câmera nativa do tablet via MediaStore (content://).
-
-        No Android, solicita permissões primeiro e só abre a câmera após confirmação.
-        Usa sempre Intent + MediaStore para evitar FileUriExposedException.
+        Abre a câmera nativa do tablet — mesma lógica da versão que funcionava
+        neste tablet (Plyer primeiro, Intent + Uri.fromFile como alternativa).
         """
+        garantir_permissao_camera_android()
+
         app = App.get_running_app()
         item = app.item_atual or {}
 
         try:
-            # Mesma pasta pública da versão que funcionava: a câmera nativa grava aqui.
             pasta = pasta_fotos_local(item)
             arquivo = pasta / nome_foto_local(item)
             self._foto_pendente_path = str(arquivo)
-            self._camera_output_path = str(arquivo)
-            self._camera_content_uri = None
             # Cópia privada que o gerador de PDF sempre consegue ler.
             self._foto_pdf_path = str(pasta_fotos_privada_app(item) / arquivo.name)
         except Exception as e:
             self.set_status(f"Erro ao preparar pasta da foto: {e}")
             return
 
-        if platform == "android":
-            self.set_status("Solicitando permissão da câmera...")
-
-            def _apos_permissao(permissions, grants):
-                # Verifica se CAMERA foi concedida
-                camara_ok = False
-                try:
-                    from android.permissions import check_permission, Permission
-                    camara_ok = check_permission(Permission.CAMERA)
-                except Exception:
-                    # Se não consegue checar, tenta abrir mesmo assim
-                    camara_ok = True
-
-                if not camara_ok:
-                    Clock.schedule_once(
-                        lambda dt: self.set_status(
-                            "Permissão da CÂMERA negada. Vá em Configurações > Aplicativos > "
-                            "Checklist > Permissões e habilite a câmera."
-                        ),
-                        0,
-                    )
-                    return
-
-                def _abrir(_dt):
-                    # 1) Plyer — o caminho que sempre abriu a câmera neste tablet.
-                    if native_camera is not None:
-                        try:
-                            self._camera_abertura_ts = int(time.time())
-                            native_camera.take_picture(
-                                filename=self._foto_pendente_path,
-                                on_complete=self._foto_nativa_concluida,
-                            )
-                            self.set_status("Câmera nativa aberta. Tire a foto e confirme no app da câmera.")
-                            return
-                        except Exception as e:
-                            self.set_status(f"Câmera nativa via Plyer falhou. Tentando alternativa. Detalhe: {e}")
-
-                    # 2) Fallback: Intent direto sem EXTRA_OUTPUT (busca foto na galeria).
-                    try:
-                        if self._abrir_camera_nativa_android(self._foto_pendente_path):
-                            return
-                        erro = getattr(self, "_ultimo_erro_camera_nativa", "Intent Android/MediaStore falhou.")
-                        self.set_status(
-                            f"Não foi possível abrir a câmera. Detalhe: {erro}"
-                        )
-                    except Exception as exc:
-                        self.set_status(f"Erro ao abrir câmera: {exc}")
-
-                Clock.schedule_once(_abrir, 0)
-
-            garantir_permissao_camera_android(callback=_apos_permissao)
-            return
-
-        # Fora do Android (teste em PC/notebook)
         if native_camera is not None:
             try:
                 native_camera.take_picture(
@@ -1997,7 +1940,14 @@ class ChecklistScreen(BaseScreen):
                 self.set_status("Câmera nativa aberta. Tire a foto e confirme.")
                 return
             except Exception as e:
-                self.set_status(f"Câmera nativa indisponível. Detalhe: {e}")
+                self.set_status(f"Câmera nativa via Plyer falhou. Tentando alternativa. Detalhe: {e}")
+
+        if platform == "android":
+            try:
+                if self._abrir_camera_nativa_android(self._foto_pendente_path):
+                    return
+            except Exception as e:
+                self.set_status(f"Câmera nativa Android falhou. Abrindo câmera interna. Detalhe: {e}")
 
         self._abrir_camera_kivy_popup(item)
 
@@ -2005,72 +1955,38 @@ class ChecklistScreen(BaseScreen):
         # Callback pode vir fora da thread principal.
         Clock.schedule_once(lambda dt: self._finalizar_foto_nativa(filename), 0)
 
-    def _finalizar_foto_nativa(self, filename=None, tentativa=0):
-        """
-        Anexa a foto tirada pela câmera nativa ao checklist.
-
-        A câmera grava na pasta pública; este método garante uma cópia legível na
-        pasta privada do app (a que o gerador de PDF sempre consegue abrir). Se o
-        arquivo público não puder ser lido diretamente (scoped storage), recupera a
-        imagem pelo MediaStore.
-        """
-        caminho = _normaliza_codigo(filename) or getattr(self, "_camera_output_path", "") or self._foto_pendente_path
+    def _finalizar_foto_nativa(self, filename=None):
+        """Anexa a foto tirada pela câmera nativa ao checklist."""
+        caminho = _normaliza_codigo(filename) or self._foto_pendente_path
         if caminho.startswith("content://"):
-            caminho = getattr(self, "_camera_output_path", "") or self._foto_pendente_path
+            caminho = self._foto_pendente_path
 
         arquivo = Path(caminho)
-        destino_pdf = Path(getattr(self, "_foto_pdf_path", "") or caminho)
-        anexado = None
-
-        # 1) Tenta ler o arquivo público diretamente e copiar para a pasta privada.
-        if _arquivo_liberado_para_leitura(arquivo):
-            try:
-                destino_pdf.parent.mkdir(parents=True, exist_ok=True)
-                if str(destino_pdf) != str(arquivo):
-                    destino_pdf.write_bytes(arquivo.read_bytes())
-                anexado = destino_pdf
-            except Exception:
-                anexado = None
-
-        # 2) Leitura direta falhou (Permission denied) — recupera pelo MediaStore.
-        if anexado is None and platform == "android":
-            uri = self._buscar_foto_recente_android()
-            if uri is not None:
-                try:
-                    self._copiar_uri_android_para_arquivo(uri, str(destino_pdf))
-                    anexado = destino_pdf
-                except Exception:
-                    anexado = None
-
-        if anexado is None:
-            # A câmera/MediaStore pode demorar alguns segundos para gravar/indexar.
-            if tentativa < 4:
-                self.set_status("Processando a foto tirada...")
-                Clock.schedule_once(lambda dt: self._finalizar_foto_nativa(filename, tentativa + 1), 1.2)
-                return
-            self.set_status(
-                "Foto não foi anexada. A câmera abriu, mas o app não conseguiu ler a foto. "
-                "Tire a foto novamente e confirme no app da câmera."
-            )
+        if not arquivo.exists() or arquivo.stat().st_size <= 0:
+            self.set_status("Foto não foi salva. Abra a câmera novamente e confirme a captura.")
             return
 
         try:
-            self._normalizar_foto_pos_camera(anexado)
+            self._normalizar_foto_pos_camera(arquivo)
         except Exception:
-            # Não bloqueia o fluxo se a normalização falhar.
             pass
 
-        if not _arquivo_liberado_para_leitura(anexado):
-            self.set_status(
-                "Foto salva, mas o app não conseguiu liberar a leitura para o PDF. "
-                "Tire a foto novamente."
-            )
-            return
+        # Garante uma cópia legível na pasta privada do app, que o gerador de
+        # PDF sempre consegue abrir mesmo quando a pasta pública fica bloqueada.
+        anexado = arquivo
+        destino_pdf = Path(getattr(self, "_foto_pdf_path", "") or caminho)
+        if str(destino_pdf) != str(arquivo):
+            try:
+                destino_pdf.parent.mkdir(parents=True, exist_ok=True)
+                destino_pdf.write_bytes(arquivo.read_bytes())
+                anexado = destino_pdf
+            except Exception:
+                anexado = arquivo
 
         self.foto_local_path = str(anexado)
         if self.lbl_foto:
-            self.lbl_foto.text = f"Foto anexada ao PDF\n{anexado}"
-        self.set_status(f"Foto anexada ao PDF pela câmera nativa do tablet: {anexado.name}")
+            self.lbl_foto.text = f"Foto salva localmente\n{anexado}"
+        self.set_status(f"Foto salva com câmera nativa: {anexado.name}")
 
     def _normalizar_foto_pos_camera(self, arquivo):
         """Aplica orientação EXIF da câmera nativa sem reduzir qualidade perceptível."""
@@ -2086,12 +2002,9 @@ class ChecklistScreen(BaseScreen):
 
     def _abrir_camera_nativa_android(self, arquivo_path):
         """
-        Abre a câmera LOCAL/NATIVA do Android SEM passar EXTRA_OUTPUT.
-
-        Passar uma URI de saída fazia a câmera Samsung devolver RESULT_CANCELED
-        mesmo com a foto tirada. Agora a câmera salva a foto onde ela quiser
-        (galeria/DCIM) e, no retorno, o app localiza a foto mais recente tirada
-        depois da abertura da câmera e copia para a pasta privada usada no PDF.
+        Abre a câmera nativa do Android via Intent + Uri.fromFile, igual à
+        versão que funcionava neste tablet. StrictMode.disableDeathOnFileUriExposure
+        evita a FileUriExposedException ao passar uma URI file:// para o app da câmera.
         """
         try:
             from jnius import autoclass
@@ -2099,20 +2012,24 @@ class ChecklistScreen(BaseScreen):
 
             PythonActivity = autoclass("org.kivy.android.PythonActivity")
             Intent = autoclass("android.content.Intent")
+            MediaStore = autoclass("android.provider.MediaStore")
+            Uri = autoclass("android.net.Uri")
+            File = autoclass("java.io.File")
 
-            ctx = PythonActivity.mActivity
+            try:
+                StrictMode = autoclass("android.os.StrictMode")
+                StrictMode.disableDeathOnFileUriExposure()
+            except Exception:
+                pass
 
-            destino = Path(arquivo_path)
-            destino.parent.mkdir(parents=True, exist_ok=True)
+            arquivo = File(arquivo_path)
+            parent = arquivo.getParentFile()
+            if parent is not None and not parent.exists():
+                parent.mkdirs()
 
-            self._camera_content_uri = None
-            self._camera_output_path = str(destino)
-            self._foto_pendente_path = str(destino)
-            # Marca o momento da abertura para achar a foto nova depois (em segundos,
-            # mesma unidade da coluna date_added do MediaStore).
-            self._camera_abertura_ts = int(time.time())
-
-            intent = Intent("android.media.action.IMAGE_CAPTURE")
+            uri = Uri.fromFile(arquivo)
+            intent = Intent(MediaStore.ACTION_IMAGE_CAPTURE)
+            intent.putExtra(MediaStore.EXTRA_OUTPUT, uri)
 
             self._camera_request_code = 7813
             try:
@@ -2121,127 +2038,15 @@ class ChecklistScreen(BaseScreen):
                 pass
             activity.bind(on_activity_result=self._on_camera_activity_result)
 
-            ctx.startActivityForResult(intent, self._camera_request_code)
-            self.set_status("Câmera local do tablet aberta. Tire a foto e confirme para anexar ao PDF.")
+            PythonActivity.mActivity.startActivityForResult(intent, self._camera_request_code)
+            self.set_status("Câmera nativa aberta. Tire a foto e confirme.")
             return True
-        except Exception as e:
+        except Exception:
             try:
                 from android import activity
                 activity.unbind(on_activity_result=self._on_camera_activity_result)
             except Exception:
                 pass
-            self._ultimo_erro_camera_nativa = f"Falha ao abrir câmera nativa do tablet: {e}"
-            return False
-
-    def _buscar_foto_recente_android(self):
-        """
-        Busca no MediaStore a foto mais recente tirada depois que a câmera abriu.
-        Retorna a content:// URI da imagem ou None.
-        """
-        try:
-            from jnius import autoclass
-            PythonActivity = autoclass("org.kivy.android.PythonActivity")
-            Uri = autoclass("android.net.Uri")
-
-            resolver = PythonActivity.mActivity.getContentResolver()
-            base_uri = Uri.parse("content://media/external/images/media")
-            desde = int(getattr(self, "_camera_abertura_ts", 0)) - 5
-
-            cursor = resolver.query(
-                base_uri,
-                ["_id", "date_added"],
-                "date_added>=?",
-                [str(desde)],
-                "date_added DESC",
-            )
-            if cursor is None:
-                return None
-            try:
-                if cursor.moveToFirst():
-                    idx = cursor.getColumnIndex("_id")
-                    foto_id = cursor.getLong(idx)
-                    return Uri.parse(f"content://media/external/images/media/{foto_id}")
-            finally:
-                try:
-                    cursor.close()
-                except Exception:
-                    pass
-        except Exception:
-            pass
-        return None
-
-    def _copiar_uri_android_para_arquivo(self, uri, destino_path):
-        """Copia a foto capturada via MediaStore para a pasta privada do app."""
-        from jnius import autoclass, jarray
-
-        PythonActivity = autoclass("org.kivy.android.PythonActivity")
-        FileOutputStream = autoclass("java.io.FileOutputStream")
-
-        destino = Path(destino_path)
-        destino.parent.mkdir(parents=True, exist_ok=True)
-
-        resolver = PythonActivity.mActivity.getContentResolver()
-        entrada = resolver.openInputStream(uri)
-        if entrada is None:
-            raise RuntimeError("Não foi possível abrir a imagem retornada pela câmera.")
-
-        saida = FileOutputStream(str(destino))
-        buffer = jarray("b")([0] * 8192)
-        try:
-            while True:
-                n = entrada.read(buffer)
-                if n is None or int(n) <= 0:
-                    break
-                saida.write(buffer, 0, int(n))
-            saida.flush()
-        finally:
-            try:
-                entrada.close()
-            except Exception:
-                pass
-            try:
-                saida.close()
-            except Exception:
-                pass
-
-        if not destino.exists() or destino.stat().st_size <= 0:
-            raise RuntimeError("A câmera retornou imagem vazia; nada foi copiado para o PDF.")
-
-        return str(destino)
-
-    def _liberar_uri_camera_android(self, uri):
-        """Remove IS_PENDING no Android 10+ para finalizar a imagem no MediaStore."""
-        try:
-            from jnius import autoclass
-            PythonActivity = autoclass("org.kivy.android.PythonActivity")
-            ContentValues = autoclass("android.content.ContentValues")
-            BuildVersion = autoclass("android.os.Build$VERSION")
-            Integer = autoclass("java.lang.Integer")
-            if int(BuildVersion.SDK_INT) >= 29:
-                values = ContentValues()
-                values.put("is_pending", Integer(0))
-                PythonActivity.mActivity.getContentResolver().update(uri, values, None, None)
-        except Exception:
-            pass
-
-    def _uri_camera_tem_dados(self, uri):
-        """Confere se a câmera realmente gravou bytes na URI do MediaStore."""
-        try:
-            from jnius import autoclass
-            PythonActivity = autoclass("org.kivy.android.PythonActivity")
-            resolver = PythonActivity.mActivity.getContentResolver()
-            entrada = resolver.openInputStream(uri)
-            if entrada is None:
-                return False
-            try:
-                primeiro = entrada.read()
-                return primeiro is not None and int(primeiro) >= 0
-            finally:
-                try:
-                    entrada.close()
-                except Exception:
-                    pass
-        except Exception:
             return False
 
     def _on_camera_activity_result(self, request_code, result_code, intent):
@@ -2257,46 +2062,7 @@ class ChecklistScreen(BaseScreen):
         except Exception:
             pass
 
-        # RESULT_OK = -1 no Android. RESULT_CANCELED = 0.
-        RESULT_OK = -1
-        try:
-            resultado_ok = int(result_code) == RESULT_OK
-        except Exception:
-            resultado_ok = True  # em caso de dúvida, tenta processar
-
-        def finalizar_resultado(_dt, tentativa=0):
-            destino = getattr(self, "_camera_output_path", "") or self._foto_pendente_path
-
-            # A câmera salvou a foto na galeria dela. Busca a imagem mais recente
-            # registrada no MediaStore desde a abertura da câmera.
-            uri = self._buscar_foto_recente_android()
-
-            if uri is None:
-                # O MediaStore pode demorar alguns segundos para indexar a foto.
-                # Tenta de novo algumas vezes antes de considerar cancelado.
-                if tentativa < 4:
-                    self.set_status("Procurando a foto tirada na galeria do tablet...")
-                    Clock.schedule_once(lambda dt: finalizar_resultado(dt, tentativa + 1), 1.2)
-                    return
-                if not resultado_ok:
-                    self.set_status("Foto cancelada. Clique em 'Abrir câmera do tablet' para tentar novamente.")
-                else:
-                    self.set_status(
-                        "A câmera fechou, mas a foto não foi encontrada na galeria. "
-                        "Tire a foto novamente e confirme no app da câmera."
-                    )
-                return
-
-            try:
-                self._copiar_uri_android_para_arquivo(uri, destino)
-                self._finalizar_foto_nativa(destino)
-            except Exception as exc:
-                self.set_status(
-                    "A foto foi tirada, mas não foi possível anexar ao PDF. "
-                    f"Detalhe: {exc}"
-                )
-
-        Clock.schedule_once(finalizar_resultado, 0.6)
+        Clock.schedule_once(lambda dt: self._finalizar_foto_nativa(self._foto_pendente_path), 0)
 
     def _abrir_camera_kivy_popup(self, item):
         """
