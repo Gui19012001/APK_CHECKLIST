@@ -838,9 +838,10 @@ ITEM_KEYS_MANGA_PNM = {
     5: "GRAXEIRAS", 6: "SISTEMA_ATUACAO", 7: "CATRACA_FREIO", 8: "TAMPA_CUBO",
     9: "PINTURA_EIXO", 10: "SOLDA", 11: "CAIXAS", 12: "PORCAS",
     13: "FALTA_SUSPENSOR", 14: "FALTA_SPT_BOLSA", 15: "FALTA_MAO_FRANCESA",
-    16: "ENTRE_CENTRO_BRACOS", 17: "GRAU_DIVERGENTE",
+    16: "ENTRE_CENTRO_BRACOS", 17: "GRAU_DIVERGENTE", 18: "MEDIDA_BSAP",
 }
 ITEM_MANGA_ENTRE_CENTRO_BRACOS_IDX = 16
+ITEM_MANGA_BSAP_IDX = 18
 OPCOES_MODELOS_MANGA_PNM = {
     4: ["", "Single", "Aço", "Alumínio", "N/A"],
     6: ["", "Spring", "Cuíca", "N/A"],
@@ -862,13 +863,16 @@ PERGUNTAS_MOLA = [
     "Os parafusos dos braços estão apertados?",
     "Porcas das bases laterais do Rack estão corretamente apertadas?",
     "Tampa do cubo, pintura e graxeiras estão conforme? As graxeiras estão em perfeito estado? Sem Avaria?",
+    "Qual sistema de freio a etiqueta pede?",
 ]
 ITEM_KEYS_MOLA = {
     1: "ETIQUETA", 2: "PLACA_INMETRO", 3: "COR_DA_VIGA", 4: "GRAMPO", 5: "FEIXE_DE_MOLA",
     6: "ENTRE_CENTRO", 7: "BRACO_FIXO", 8: "BRACO_MOVEL", 9: "PARAFUSO_DOS_BRACOS",
-    10: "RAQUEAMENTO", 11: "COMPONENTES",
+    10: "RAQUEAMENTO", 11: "COMPONENTES", 12: "SISTEMA_FREIO",
 }
 ITENS_OBS_OBRIGATORIA_MOLA = {3, 4, 5, 6, 7, 8}
+OPCOES_SISTEMA_FREIO_MOLA = {12: ["", "Spring", "Cuíca", "Spring Manual", "Cuíca Manual"]}
+ITEM_MOLA_SISTEMA_FREIO_IDX = 12
 
 PERGUNTAS_EIXO = [
     "Etiqueta do produto – As informações estão corretas / legíveis conforme modelo e gravação do eixo?",
@@ -928,6 +932,7 @@ def perguntas_por_tipo(tipo_producao):
     if tipo == "MANGA":
         perguntas.append("A medida do entre centro dos braços estão conforme especificado na etiqueta? Informe:")
         perguntas.append("Grau do Manga conforme etiqueta do produto? Escreva qual o Grau:")
+        perguntas.append("Qual medida do BSAP encontrada?")
     return perguntas
 
 
@@ -1143,6 +1148,8 @@ def salvar_checklist_supabase(item_apontamento, respostas, complementos, usuario
 def complemento_config(tipo_producao, idx):
     tipo = _normaliza_codigo(tipo_producao).upper()
     if tipo == "MOLA":
+        if idx in OPCOES_SISTEMA_FREIO_MOLA:
+            return "spinner", OPCOES_SISTEMA_FREIO_MOLA[idx], "Selecione o sistema de freio pedido pela etiqueta."
         if idx in ITENS_OBS_OBRIGATORIA_MOLA:
             return "texto", None, "Obrigatório: informe valor / tipo / dimensão."
         return "", None, ""
@@ -1152,6 +1159,8 @@ def complemento_config(tipo_producao, idx):
         return "", None, ""
     if tipo == "MANGA" and idx == ITEM_MANGA_ENTRE_CENTRO_BRACOS_IDX:
         return "numero", None, "Obrigatório: informe numericamente a cota encontrada."
+    if tipo == "MANGA" and idx == ITEM_MANGA_BSAP_IDX:
+        return "numero", None, "Obrigatório: informe numericamente a medida do BSAP encontrada."
     if idx in OPCOES_MODELOS_MANGA_PNM:
         return "spinner", OPCOES_MODELOS_MANGA_PNM[idx], "Selecione o modelo quando aplicável."
     if idx in ITENS_SIM_NAO_MANGA_PNM:
@@ -2207,7 +2216,14 @@ class ChecklistScreen(BaseScreen):
             if not validar_medicao_numerica(medida_entre_centro):
                 self.set_status("⚠️ Informe numericamente a cota do entre centro dos braços do MANGA.")
                 return
+            medida_bsap = normalizar_texto(complementos.get(ITEM_MANGA_BSAP_IDX, ""))
+            if not validar_medicao_numerica(medida_bsap):
+                self.set_status("⚠️ Informe numericamente a medida do BSAP encontrada.")
+                return
         if tipo == "MOLA":
+            if not normalizar_texto(complementos.get(ITEM_MOLA_SISTEMA_FREIO_IDX, "")):
+                self.set_status("⚠️ Selecione o sistema de freio que a etiqueta pede.")
+                return
             faltam_obs = [idx for idx in ITENS_OBS_OBRIGATORIA_MOLA if not normalizar_texto(complementos.get(idx, ""))]
             if faltam_obs:
                 keys = item_keys_por_tipo(tipo)
