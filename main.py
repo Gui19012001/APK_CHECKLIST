@@ -4,6 +4,7 @@
 
 import os
 import json
+import hashlib
 import re
 import time
 import threading
@@ -122,7 +123,6 @@ TOTVS_PASSWORD = os.getenv("TOTVS_PASSWORD", "").strip()
 
 # Tabelas novas para controle de fluxo.
 TABELA_RETRABALHO_CHECKLIST = os.getenv("TABELA_RETRABALHO_CHECKLIST", "fila_retrabalho_checklist").strip()
-TABELA_LOG_APONTAMENTO_CHECKLIST = os.getenv("TABELA_LOG_APONTAMENTO_CHECKLIST", "checklist_apontamento_totvs_log").strip()
 
 INACTIVITY_TIMEOUT_SEC = 30 * 60
 # No Android, a câmera traseira normalmente é o índice 0.
@@ -150,6 +150,23 @@ def _normaliza_codigo(v) -> str:
     if s.endswith(".0") and s[:-2].isdigit():
         s = s[:-2]
     return s
+
+
+def normalizar_op_totvs(valor, tamanho=11) -> str:
+    """
+    Mantém a OP como texto com exatamente 11 dígitos.
+
+    Exemplos:
+        9171302001   -> 09171302001
+        09171302001  -> 09171302001
+
+    A OP deve permanecer como string no JSON para preservar zeros à esquerda.
+    """
+    op = _normaliza_codigo(valor)
+    op = re.sub(r"\s+", "", op)
+    if op.isdigit() and len(op) < int(tamanho):
+        op = op.zfill(int(tamanho))
+    return op
 
 
 def _agora_utc_iso():
@@ -404,13 +421,13 @@ def salvar_foto_para_pdf(img, item_apontamento):
 
 
 def nome_foto_local(item_apontamento):
-    op = _normaliza_codigo(item_apontamento.get("op")) or "NA"
+    op = normalizar_op_totvs(item_apontamento.get("op")) or "NA"
     serie = _normaliza_codigo(item_apontamento.get("numero_serie")) or "NA"
     ts = datetime.datetime.now(TZ).strftime("%Y%m%d_%H%M%S")
     return f"{serie}__OP{op}__vista_superior__{ts}.jpg"
 
 def nome_pdf_local(item_apontamento):
-    op = _normaliza_codigo(item_apontamento.get("op")) or "NA"
+    op = normalizar_op_totvs(item_apontamento.get("op")) or "NA"
     serie = _normaliza_codigo(item_apontamento.get("numero_serie")) or "NA"
     ts = datetime.datetime.now(TZ).strftime("%Y%m%d_%H%M%S")
     return f"checklist_{serie}__OP{op}__{ts}.pdf"
@@ -613,7 +630,7 @@ def gerar_pdf_checklist_local(item_apontamento, respostas, complementos, usuario
     Image, ImageDraw, ImageFont, ImageOps = _safe_import_pillow()
 
     numero_serie = _normaliza_codigo(item_apontamento.get("numero_serie")) or "-"
-    op = _normaliza_codigo(item_apontamento.get("op")) or "-"
+    op = normalizar_op_totvs(item_apontamento.get("op")) or "-"
     tipo = _normaliza_codigo(item_apontamento.get("tipo_producao")).upper() or "-"
     data_apontamento = _fmt_data_local(item_apontamento.get("data_hora"))
     data_inspecao = datetime.datetime.now(TZ).strftime("%d/%m/%Y %H:%M:%S")
@@ -874,6 +891,30 @@ def _janela_operacional_utc_por_data_base(data_base):
     )
 
 
+def _parse_data_operacional(valor):
+    """Converte a data do filtro para ``date``. Aceita DD/MM/AAAA e AAAA-MM-DD."""
+    if isinstance(valor, datetime.datetime):
+        return valor.date()
+    if isinstance(valor, datetime.date):
+        return valor
+
+    txt = normalizar_texto(valor)
+    if not txt:
+        raise ValueError("Informe a data no formato DD/MM/AAAA.")
+
+    for formato in ("%d/%m/%Y", "%Y-%m-%d", "%d%m%Y"):
+        try:
+            return datetime.datetime.strptime(txt, formato).date()
+        except ValueError:
+            continue
+
+    raise ValueError("Data inválida. Use o formato DD/MM/AAAA.")
+
+
+def _fmt_data_operacional(data_base):
+    return _parse_data_operacional(data_base).strftime("%d/%m/%Y")
+
+
 def _inicio_fim_pendentes_antigos_utc(dias=5):
     """
     Janela dos pendentes antigos:
@@ -925,6 +966,78 @@ def limpar_mensagem_totvs(msg) -> str:
     msg = remover_cabecalho_ajuda(str(msg))
     linhas = [re.sub(r"\s+", " ", linha).strip() for linha in msg.split("\n") if linha.strip()]
     return " ".join(linhas).strip()
+
+
+def limpar_detalhe_retorno_batch(texto, max_chars=1200) -> str:
+    """
+    Resume o retorno individual do TOTVS para exibir no processamento em lote.
+    Mantém o motivo do erro/retorno, sem esconder a causa quando 4 itens são enviados em sequência.
+    """
+    if texto is None:
+        return "Sem detalhe retornado."
+
+    txt = normalizar_quebras(str(texto)).strip()
+    if not txt:
+        return "Sem detalhe retornado."
+
+    # Prioriza o que vem após o marcador usado pelas funções de apontamento.
+    marcador = "Retorno TOTVS:"
+    if marcador in txt:
+        txt = txt.split(marcador, 1)[1].strip()
+    else:
+        linhas = []
+        for linha in txt.split("\n"):
+            l = linha.strip()
+            if not l:
+                continue
+            upper = l.upper()
+            if upper.startswith("FILA APONTADORES:"):
+                continue
+            if upper.startswith("TOTVS:"):
+                continue
+            if upper.startswith("PRODUÇÃO:") or upper.startswith("PRODUCAO:"):
+                continue
+            if upper.startswith("HTTP TOTVS:"):
+                continue
+            linhas.append(l)
+        txt = " ".join(linhas).strip()
+
+    txt = limpar_mensagem_totvs(txt)
+    if not txt:
+        txt = "Sem detalhe retornado."
+
+    if len(txt) > max_chars:
+        txt = txt[:max_chars].rstrip() + "..."
+
+    return txt
+
+
+def formatar_detalhe_retorno_lote(texto, max_chars=1000) -> str:
+    """Mantém as quebras de linha do retorno da API para leitura na tela."""
+    if texto is None:
+        return "Sem detalhe retornado."
+
+    txt = normalizar_quebras(str(texto)).strip()
+    if not txt:
+        return "Sem detalhe retornado."
+
+    linhas = []
+    for linha in txt.split("\n"):
+        linha = re.sub(r"\s+", " ", linha).strip()
+        if not linha:
+            continue
+
+        upper = linha.upper()
+        if upper.startswith("PRODUÇÃO:") or upper.startswith("PRODUCAO:"):
+            continue
+        if upper.startswith("TOTVS:"):
+            continue
+        linhas.append(linha)
+
+    detalhe = "\n".join(linhas).strip() or "Sem detalhe retornado."
+    if len(detalhe) > max_chars:
+        detalhe = detalhe[:max_chars].rstrip() + "..."
+    return detalhe
 
 
 def converter_saldo_para_float(valor):
@@ -1042,25 +1155,208 @@ def formatar_mensagem_tela_totvs(msg):
     return "\n".join(linhas).strip(), itens
 
 
+RETORNO_TOTVS_LOTE_DUPLICADO = "ERRO NA VERIFICAÇÃO DA API!!"
+
+
+def retorno_totvs_indica_lote_duplicado(valor) -> bool:
+    """
+    Regra temporária definida para esta API:
+    quando o retorno for exatamente {"note": "ERRO NA VERIFICAÇÃO DA API!!"},
+    significa que o lote já foi apontado. Nesse caso o item deve ser concluído
+    como APONTADO e não permanecer disponível para novo envio.
+    """
+    if valor is None:
+        return False
+
+    if isinstance(valor, dict):
+        # Resposta direta da API.
+        for chave in ("note", "message"):
+            if chave in valor and retorno_totvs_indica_lote_duplicado(valor.get(chave)):
+                return True
+
+        # Registro completo salvo em resposta_api.
+        for chave in ("body_json", "body", "mensagem_amigavel", "mensagem_tela"):
+            if chave in valor and retorno_totvs_indica_lote_duplicado(valor.get(chave)):
+                return True
+        return False
+
+    if isinstance(valor, (list, tuple)):
+        return any(retorno_totvs_indica_lote_duplicado(item) for item in valor)
+
+    texto = str(valor).strip()
+    if not texto:
+        return False
+
+    # Se vier como JSON serializado, abre e verifica o campo note.
+    if texto[:1] in ("{", "["):
+        try:
+            convertido = json.loads(texto)
+            if convertido != valor and retorno_totvs_indica_lote_duplicado(convertido):
+                return True
+        except Exception:
+            pass
+
+    normalizado = re.sub(r"\s+", " ", remover_cabecalho_ajuda(texto)).strip().upper()
+
+    # Aceita somente a mensagem operacional definida para lote duplicado,
+    # mas tolera variações de quantidade de exclamações e espaços no fim.
+    # A regra é global porque esta função é usada pelo mesmo interpretador
+    # de retorno TOTVS em MOLA, MANGA, PNM e EIXO.
+    normalizado_base = normalizado.rstrip("! .").strip()
+    return normalizado_base in {
+        "ERRO NA VERIFICAÇÃO DA API",
+        "ERRO NA VERIFICACAO DA API",
+    }
+
+
+def texto_indica_erro_api_totvs(texto) -> bool:
+    """
+    Algumas rotinas REST do Protheus retornam HTTP 200 mesmo quando a regra
+    interna da API falha. Nesses casos o corpo vem com texto de erro e não
+    pode ser tratado como TOTVS OK.
+
+    Exceção operacional: o retorno exato de verificação da API representa
+    lote já apontado e, portanto, é tratado como conclusão válida.
+    """
+    if retorno_totvs_indica_lote_duplicado(texto):
+        return False
+
+    txt = limpar_mensagem_totvs(texto)
+    upper = txt.upper()
+    if not upper:
+        return False
+
+    gatilhos = [
+        "ERRO NA VERIFICAÇÃO DA API",
+        "ERRO NA VERIFICACAO DA API",
+        "ERRO NA API",
+        "FALHA NA API",
+        "FALHA AO",
+        "OP NÃO EXISTE",
+        "OP NAO EXISTE",
+        "NÃO EXISTE QUANTIDADE SUFICIENTE EM ESTOQUE",
+        "NAO EXISTE QUANTIDADE SUFICIENTE EM ESTOQUE",
+        "SALDO INDISPON",
+        "USUÁRIO OU SENHA",
+        "USUARIO OU SENHA",
+        "NÃO AUTORIZADO",
+        "NAO AUTORIZADO",
+        "UNAUTHORIZED",
+        "FORBIDDEN",
+    ]
+    if any(g in upper for g in gatilhos):
+        return True
+
+    # Caso o retorno seja simplesmente "ERRO ..." sem um campo errorId.
+    return upper.startswith("ERRO") or upper.startswith("ERROR")
+
+
+def log_apontamento_sucesso_valido(log) -> bool:
+    """Valida logs antigos também: se gravou sucesso=true mas o retorno contém ERRO, não conta como apontado."""
+    if not bool((log or {}).get("sucesso")):
+        return False
+    retorno = (log or {}).get("retorno") or ""
+    return not texto_indica_erro_api_totvs(retorno)
+
+
+def fila_totvs_enviada_valida(fila) -> bool:
+    """
+    Considera concluído quando a fila está ENVIADA e não há erro real.
+    O retorno específico de lote duplicado também é válido, pois representa
+    um lote que já está apontado no TOTVS.
+    """
+    fila = fila or {}
+    if normalizar_status_fila(fila.get("status")) != "enviado":
+        return False
+
+    resposta = fila.get("resposta_api") or ""
+    if retorno_totvs_indica_lote_duplicado(resposta):
+        return True
+
+    ultimo_erro = normalizar_texto(fila.get("ultimo_erro"))
+    if ultimo_erro:
+        return False
+
+    return not texto_indica_erro_api_totvs(resposta)
+
+
+def marcar_fila_enviada_invalida_como_erro(fila, numero_serie=None, op=None, tipo_producao=None, linha=None):
+    """Reabre como ERRO uma fila antiga marcada como enviada com retorno inválido."""
+    fila = dict(fila or {})
+    fila_id = fila.get("id")
+    if not fila_id:
+        return fila
+
+    resposta = fila.get("resposta_api") or ""
+    motivo = limpar_mensagem_totvs(resposta) or "Retorno TOTVS inválido."
+    if len(motivo) > 1200:
+        motivo = motivo[:1200].rstrip() + "..."
+
+    try:
+        atualizar_item_fila(
+            fila_id,
+            {
+                "status": "erro",
+                "ultimo_erro": motivo,
+            },
+        )
+        fila["status"] = "erro"
+        fila["ultimo_erro"] = motivo
+    except Exception:
+        pass
+
+    apontamento_id = fila.get("apontamento_id")
+    if apontamento_id:
+        atualizar_status_apontamento(
+            apontamento_id,
+            "erro",
+            linha=linha,
+            tipo_producao=tipo_producao,
+            numero_serie=numero_serie,
+            op=op,
+        )
+    return fila
+
+
+
 def interpretar_retorno_totvs(response):
     corpo = corpo_resposta_http(response)
 
     if isinstance(corpo, dict):
         body_raw = json.dumps(corpo, ensure_ascii=False, indent=2)
+
         note = corpo.get("note")
         message = corpo.get("message")
         error = corpo.get("error")
         error_id = corpo.get("errorId")
+
         mensagem_base = note or message or error or body_raw
-        mensagem_amigavel = limpar_mensagem_totvs(mensagem_base)
-        mensagem_tela, itens_estoque = formatar_mensagem_tela_totvs(mensagem_base)
+
+        lote_ja_apontado = retorno_totvs_indica_lote_duplicado(corpo)
+
+        if lote_ja_apontado:
+            mensagem_amigavel = "Lote já apontado anteriormente no TOTVS."
+            mensagem_tela = "LOTE JÁ APONTADO - considerado como APONTADO e retirado da fila."
+            itens_estoque = []
+        else:
+            mensagem_amigavel = limpar_mensagem_totvs(mensagem_base)
+            mensagem_tela, itens_estoque = formatar_mensagem_tela_totvs(mensagem_base)
+
         texto_upper = mensagem_amigavel.upper()
-        erro_negocio = bool(error_id or error)
+        erro_negocio = bool(error_id or error) and not lote_ja_apontado
         if "OP NÃO EXISTE" in texto_upper or "OP NAO EXISTE" in texto_upper:
             erro_negocio = True
-        sucesso = (200 <= response.status_code < 300) and not erro_negocio
+        if not lote_ja_apontado and (
+            texto_indica_erro_api_totvs(mensagem_base)
+            or texto_indica_erro_api_totvs(body_raw)
+        ):
+            erro_negocio = True
+
+        sucesso = (200 <= response.status_code < 300) and (lote_ja_apontado or not erro_negocio)
+
         return {
             "sucesso": sucesso,
+            "lote_ja_apontado": lote_ja_apontado,
             "status_code": response.status_code,
             "body_raw": body_raw,
             "body_json": corpo,
@@ -1071,13 +1367,25 @@ def interpretar_retorno_totvs(response):
         }
 
     body_raw = str(corpo)
-    mensagem_amigavel = limpar_mensagem_totvs(body_raw)
-    mensagem_tela, itens_estoque = formatar_mensagem_tela_totvs(body_raw)
+    lote_ja_apontado = retorno_totvs_indica_lote_duplicado(body_raw)
+    if lote_ja_apontado:
+        mensagem_amigavel = "Lote já apontado anteriormente no TOTVS."
+        mensagem_tela = "LOTE JÁ APONTADO - considerado como APONTADO e retirado da fila."
+        itens_estoque = []
+    else:
+        mensagem_amigavel = limpar_mensagem_totvs(body_raw)
+        mensagem_tela, itens_estoque = formatar_mensagem_tela_totvs(body_raw)
+
     texto_upper = mensagem_amigavel.upper()
+
     erro_negocio = "OP NÃO EXISTE" in texto_upper or "OP NAO EXISTE" in texto_upper
-    sucesso = (200 <= response.status_code < 300) and not erro_negocio
+    if not lote_ja_apontado and texto_indica_erro_api_totvs(body_raw):
+        erro_negocio = True
+    sucesso = (200 <= response.status_code < 300) and (lote_ja_apontado or not erro_negocio)
+
     return {
         "sucesso": sucesso,
+        "lote_ja_apontado": lote_ja_apontado,
         "status_code": response.status_code,
         "body_raw": body_raw,
         "body_json": None,
@@ -1088,36 +1396,23 @@ def interpretar_retorno_totvs(response):
     }
 
 
-def registrar_log_apontamento_checklist(item_apontamento, usuario, origem, sucesso, status_code, payload, retorno):
-    """Grava histórico do apontamento via checklist. Se a tabela não existir, não bloqueia o fluxo."""
-    try:
-        if not isinstance(retorno, str):
-            retorno = json.dumps(retorno, ensure_ascii=False, indent=2)
-        supabase_post(TABELA_LOG_APONTAMENTO_CHECKLIST, {
-            "numero_serie": _normaliza_codigo(item_apontamento.get("numero_serie")),
-            "op": _normaliza_codigo(item_apontamento.get("op")),
-            "tipo_producao": _normaliza_codigo(item_apontamento.get("tipo_producao")).upper(),
-            "linha": linha_atual_app(),
-            "usuario": _normaliza_codigo(usuario),
-            "origem": origem,
-            "sucesso": bool(sucesso),
-            "status_code": int(status_code or 0) if str(status_code or "").isdigit() else None,
-            "payload": json.dumps(payload, ensure_ascii=False),
-            "retorno": str(retorno or "")[:4000],
-            "criado_em": _agora_utc_iso(),
-        })
-    except Exception:
-        pass
-
-
 def apontar_op_totvs(op: str, lotectl: str, username: str, password: str):
     if not username or not password:
         return False, {"erro": "Informe usuário e senha do TOTVS."}
 
+    # Última barreira antes do POST: mantém a OP como string de 11 dígitos.
+    # Assim, OPs iniciadas por zero chegam ao TOTVS sem perder o primeiro dígito.
+    op_texto = normalizar_op_totvs(op)
+    if not op_texto or not op_texto.isdigit() or len(op_texto) != 11:
+        return False, {
+            "erro": f"OP inválida para envio ao TOTVS: '{op_texto}'. A OP deve possuir 11 dígitos.",
+            "op_recebida": op_texto,
+        }
+
     payload = {
         "quant": 1,
         "lotectl": lotectl if lotectl else " ",
-        "op": op,
+        "op": op_texto,
     }
 
     url = f"{TOTVS_API_BASE}/NEW"
@@ -1128,10 +1423,11 @@ def apontar_op_totvs(op: str, lotectl: str, username: str, password: str):
             json=payload,
             headers=headers_totvs(),
             auth=HTTPBasicAuth(username, password),
-            timeout=TOTVS_TIMEOUT,
+            timeout=TOTVS_TIMEOUT
         )
 
         interpretado = interpretar_retorno_totvs(response)
+
         retorno = {
             "url": url,
             "payload": payload,
@@ -1142,29 +1438,635 @@ def apontar_op_totvs(op: str, lotectl: str, username: str, password: str):
             "mensagem_amigavel": interpretado["mensagem_amigavel"],
             "mensagem_tela": interpretado["mensagem_tela"],
             "itens_estoque": interpretado["itens_estoque"],
+            "lote_ja_apontado": bool(interpretado.get("lote_ja_apontado")),
         }
+
         return interpretado["sucesso"], retorno
 
     except Exception as e:
         return False, {
             "url": url,
             "payload": payload,
-            "erro": f"Falha ao chamar API TOTVS: {e}",
+            "erro": f"Falha ao chamar API TOTVS: {e}"
         }
+
+
+
+
+# =========================
+# FILA TOTVS - MESMA LÓGICA DO APP DE APONTAMENTO
+# =========================
+def agora_iso():
+    return _agora_utc_iso()
+
+
+def normalizar_status_bd(valor):
+    txt = _normaliza_codigo(valor).lower()
+    if txt in ("apontado", "ok", "enviado"):
+        return "apontado"
+    if txt in ("erro", "error"):
+        return "erro"
+    return "pendente"
+
+
+def normalizar_status_fila(valor):
+    txt = _normaliza_codigo(valor).lower()
+    if txt in ("enviado", "apontado", "ok"):
+        return "enviado"
+    if txt in ("erro", "error"):
+        return "erro"
+    if txt in ("removido", "removida"):
+        return "removido"
+    return "pendente"
+
+
+def resolver_linha(linha=None, tipo_producao=None):
+    linha_norm = _normaliza_codigo(linha).upper()
+    tipo_norm = _normaliza_codigo(tipo_producao).upper()
+
+    if linha_norm in ("MANGA_PNM", "MOLA", "EIXO", "ESTEIRA", "APONTADORES"):
+        return linha_norm
+    if tipo_norm == "MOLA":
+        return "MOLA"
+    if tipo_norm in ("EIXO", "EIXOS"):
+        return "EIXO"
+    if tipo_norm == "ESTEIRA":
+        return "ESTEIRA"
+    return "MANGA_PNM"
+
+
+def get_apontamentos_table(linha=None, tipo_producao=None):
+    linha_resolvida = resolver_linha(linha, tipo_producao)
+    if linha_resolvida == "APONTADORES":
+        return None
+    if linha_resolvida == "MOLA":
+        return "apontamentos_mola"
+    if linha_resolvida in ("EIXO", "ESTEIRA"):
+        return "apontamentos"
+    return "apontamentos_manga_pnm"
+
+
+def atualizar_status_apontamento(apontamento_id, novo_status, linha=None, tipo_producao=None, numero_serie=None, op=None):
+    """
+    Atualiza o status da produção quando a tabela possui essa coluna.
+
+    A tabela public.apontamentos usada pelo EIXO não possui a coluna status
+    neste ambiente. Para ela, a fonte oficial do andamento é
+    fila_apontamento_totvs.status, então não fazemos SELECT/PATCH em status.
+    """
+    table_name = get_apontamentos_table(linha, tipo_producao)
+    if not table_name:
+        return False
+
+    # Evita os HTTP 400 vistos no EIXO: coluna status não existe em apontamentos.
+    if table_name == "apontamentos":
+        return True
+
+    status_norm = normalizar_status_bd(novo_status)
+    ids_candidatos = []
+
+    def add_id(valor):
+        try:
+            valor = int(valor)
+        except Exception:
+            return
+        if valor not in ids_candidatos:
+            ids_candidatos.append(valor)
+
+    add_id(apontamento_id)
+
+    try:
+        params = {
+            "select": "id",
+            "order": "id.desc",
+            "limit": "20",
+        }
+        if numero_serie:
+            params["numero_serie"] = f"eq.{_normaliza_codigo(numero_serie)}"
+        if op:
+            params["op"] = f"eq.{normalizar_op_totvs(op)}"
+        if table_name != "apontamentos_mola" and tipo_producao:
+            params["tipo_producao"] = f"eq.{_normaliza_codigo(tipo_producao)}"
+
+        for row in supabase_get(table_name, params) or []:
+            add_id(row.get("id"))
+    except Exception:
+        pass
+
+    if not ids_candidatos:
+        return False
+
+    for cid in ids_candidatos:
+        try:
+            supabase_patch(
+                table_name,
+                {"id": f"eq.{cid}"},
+                {"status": status_norm},
+            )
+            return True
+        except Exception:
+            continue
+
+    return False
+
+
+def chave_apontamento_fila_totvs(apontamento_id):
+    """
+    Converte o ID da produção para uma chave compatível com o BIGINT da
+    fila_apontamento_totvs.
+
+    - MOLA/MANGA/PNM: mantém o ID numérico original.
+    - EIXO: o ID é UUID; gera um BIGINT negativo, estável e determinístico.
+
+    O uso de valores negativos reserva um espaço separado dos IDs numéricos
+    normais, que são positivos, e evita erro 22P02 no PostgREST.
+    """
+    valor = _normaliza_codigo(apontamento_id)
+    if not valor:
+        return None
+
+    if re.fullmatch(r"-?\d+", valor):
+        try:
+            return int(valor)
+        except Exception:
+            return None
+
+    digest = hashlib.sha256(valor.lower().encode("utf-8")).digest()
+    numero = int.from_bytes(digest[:8], byteorder="big", signed=False)
+    numero = numero & 0x7FFFFFFFFFFFFFFF
+    if numero == 0:
+        numero = 1
+    return -numero
+
+
+def buscar_item_fila_por_apontamento(
+    apontamento_id,
+    numero_serie=None,
+    op=None,
+    tipo_producao=None,
+):
+    """
+    Busca a fila usando uma chave BIGINT segura.
+
+    Para o EIXO, o UUID nunca é enviado ao filtro apontamento_id, porque essa
+    coluna é BIGINT no Supabase. Como compatibilidade, também procura por
+    série + OP + tipo, permitindo reutilizar registros antigos.
+    """
+    chave_fila = chave_apontamento_fila_totvs(apontamento_id)
+
+    if chave_fila is not None:
+        try:
+            dados = supabase_get(
+                "fila_apontamento_totvs",
+                {
+                    "select": "*",
+                    "apontamento_id": f"eq.{chave_fila}",
+                    "order": "id.desc",
+                    "limit": "1",
+                },
+            )
+            if dados:
+                return dados[0]
+        except Exception:
+            pass
+
+    numero_serie = _normaliza_codigo(numero_serie)
+    op = normalizar_op_totvs(op)
+    tipo_producao = _normaliza_codigo(tipo_producao).upper()
+
+    if numero_serie and op:
+        params = {
+            "select": "*",
+            "numero_serie": f"eq.{numero_serie}",
+            "op": f"eq.{op}",
+            "order": "id.desc",
+            "limit": "1",
+        }
+        if tipo_producao:
+            params["tipo_producao"] = f"eq.{tipo_producao}"
+        try:
+            dados = supabase_get("fila_apontamento_totvs", params)
+            return dados[0] if dados else None
+        except Exception:
+            return None
+
+    return None
+
+
+def _erro_duplicidade_fila_totvs(erro) -> bool:
+    """Identifica conflito da chave única apontamento_id na fila TOTVS."""
+    txt = str(erro or "").upper()
+    return (
+        "HTTP 409" in txt
+        or "23505" in txt
+        or "DUPLICATE KEY" in txt
+        or "ALREADY EXISTS" in txt
+    )
+
+
+def criar_item_fila_totvs(apontamento_id, numero_serie, op, tipo_producao, usuario):
+    chave_fila = chave_apontamento_fila_totvs(apontamento_id)
+    if chave_fila is None:
+        raise RuntimeError("apontamento_id vazio ao criar fila TOTVS.")
+
+    numero_serie = _normaliza_codigo(numero_serie)
+    op = normalizar_op_totvs(op)
+    tipo_producao = _normaliza_codigo(tipo_producao).upper()
+
+    payload = {
+        "apontamento_id": chave_fila,
+        "numero_serie": numero_serie,
+        "op": op,
+        "tipo_producao": tipo_producao,
+        "usuario": _normaliza_codigo(usuario),
+        "data_hora": agora_iso(),
+        "status": "pendente",
+        "tentativas": 0,
+        "ultimo_erro": None,
+        "resposta_api": None,
+    }
+
+    try:
+        dados = supabase_post("fila_apontamento_totvs", payload)
+        return dados[0] if dados else None
+    except Exception as e:
+        if not _erro_duplicidade_fila_totvs(e):
+            raise
+
+        for tentativa in range(3):
+            fila_existente = buscar_item_fila_por_apontamento(
+                apontamento_id,
+                numero_serie=numero_serie,
+                op=op,
+                tipo_producao=tipo_producao,
+            )
+            if fila_existente:
+                return fila_existente
+
+            if tentativa < 2:
+                time.sleep(0.20)
+
+        raise RuntimeError(
+            "A fila TOTVS já existe para este apontamento, "
+            "mas não foi possível recuperar o registro existente."
+        ) from e
+
+
+def atualizar_item_fila(fila_id, payload):
+    supabase_patch(
+        "fila_apontamento_totvs",
+        {"id": f"eq.{int(fila_id)}"},
+        payload,
+    )
+
+
+def reativar_item_fila_totvs(fila, numero_serie, op, tipo_producao, usuario):
+    """Reabre o mesmo registro quando a fila foi marcada como removida."""
+    fila = dict(fila or {})
+    fila_id = fila.get("id")
+    if not fila_id:
+        return fila
+
+    payload = {
+        "numero_serie": _normaliza_codigo(numero_serie),
+        "op": normalizar_op_totvs(op),
+        "tipo_producao": _normaliza_codigo(tipo_producao),
+        "usuario": _normaliza_codigo(usuario),
+        "data_hora": agora_iso(),
+        "status": "pendente",
+        "tentativas": 0,
+        "ultimo_erro": None,
+        "resposta_api": None,
+    }
+    atualizar_item_fila(fila_id, payload)
+    fila.update(payload)
+    return fila
+
+
+def salvar_ocorrencias_apontamento_totvs(numero_serie, op, tipo_producao, usuario, itens_estoque, resposta_api, tentativas):
+    numero_serie = _normaliza_codigo(numero_serie)
+    op = normalizar_op_totvs(op)
+    tipo_producao = _normaliza_codigo(tipo_producao)
+    usuario = _normaliza_codigo(usuario)
+
+    if not itens_estoque:
+        return
+
+    for item in itens_estoque:
+        codigo = _normaliza_codigo(item.get("produto"))
+        ocorrencia = normalizar_texto(item.get("ocorrencia") or item.get("motivo"))
+
+        if not codigo or not ocorrencia:
+            continue
+
+        try:
+            existente = supabase_get(
+                "ocorrencias_apontamento_totvs",
+                {
+                    "select": "id",
+                    "numero_serie": f"eq.{numero_serie}",
+                    "op": f"eq.{op}",
+                    "codigo": f"eq.{codigo}",
+                    "ocorrencia": f"eq.{ocorrencia}",
+                    "limit": "1",
+                },
+            )
+            if existente:
+                continue
+        except Exception:
+            pass
+
+        payload = {
+            "numero_serie": numero_serie,
+            "op": op,
+            "codigo": codigo,
+            "quantidade": item.get("saldo_num"),
+            "tipo_producao": tipo_producao,
+            "usuario": usuario,
+            "data_hora": agora_iso(),
+            "armazem": item.get("armazem"),
+            "ocorrencia": ocorrencia,
+            "tentativas": int(tentativas),
+            "resposta_api": resposta_api,
+        }
+
+        try:
+            supabase_post("ocorrencias_apontamento_totvs", payload)
+        except Exception:
+            pass
+
+
+def garantir_fila_totvs_para_checklist(item_apontamento, usuario):
+    """
+    Liga o checklist à mesma fila_apontamento_totvs usada pelo app normal.
+    - Reutiliza fila pendente/erro.
+    - Não cria duplicidade.
+    - Se já estiver ENVIADO, apenas confirma o status da produção.
+    """
+    apontamento_id = _normaliza_codigo(
+        item_apontamento.get("id") or item_apontamento.get("apontamento_id")
+    )
+    numero_serie = _normaliza_codigo(item_apontamento.get("numero_serie"))
+    op = normalizar_op_totvs(item_apontamento.get("op"))
+    tipo_producao = _normaliza_codigo(item_apontamento.get("tipo_producao")).upper()
+    linha = linha_atual_app()
+
+    if not apontamento_id:
+        table_name = get_apontamentos_table(linha, tipo_producao)
+        if table_name:
+            campos = "id,numero_serie,op"
+            if table_name != "apontamentos_mola":
+                campos += ",tipo_producao"
+            params = {
+                "select": campos,
+                "numero_serie": f"eq.{numero_serie}",
+                "op": f"eq.{op}",
+                "order": "id.desc",
+                "limit": "1",
+            }
+            if table_name != "apontamentos_mola" and tipo_producao:
+                params["tipo_producao"] = f"eq.{tipo_producao}"
+            dados = supabase_get(table_name, params)
+            if dados:
+                apontamento_id = _normaliza_codigo(dados[0].get("id"))
+
+    if not apontamento_id:
+        raise RuntimeError("Não encontrei apontamento_id da produção para criar fila TOTVS.")
+
+    fila = buscar_item_fila_por_apontamento(
+        apontamento_id,
+        numero_serie=numero_serie,
+        op=op,
+        tipo_producao=tipo_producao,
+    )
+    if fila:
+        status = normalizar_status_fila(fila.get("status"))
+        if status == "enviado":
+            if fila_totvs_enviada_valida(fila):
+                atualizar_status_apontamento(
+                    apontamento_id,
+                    "apontado",
+                    linha=linha,
+                    tipo_producao=tipo_producao,
+                    numero_serie=numero_serie,
+                    op=op,
+                )
+                return fila
+            fila = marcar_fila_enviada_invalida_como_erro(
+                fila,
+                numero_serie=numero_serie,
+                op=op,
+                tipo_producao=tipo_producao,
+                linha=linha,
+            )
+            status = normalizar_status_fila(fila.get("status"))
+        if status in ("pendente", "erro"):
+            return fila
+        if status == "removido":
+            return reativar_item_fila_totvs(
+                fila,
+                numero_serie=numero_serie,
+                op=op,
+                tipo_producao=tipo_producao,
+                usuario=usuario,
+            )
+
+    atualizar_status_apontamento(
+        apontamento_id,
+        "pendente",
+        linha=linha,
+        tipo_producao=tipo_producao,
+        numero_serie=numero_serie,
+        op=op,
+    )
+    fila = criar_item_fila_totvs(
+        apontamento_id,
+        numero_serie,
+        op,
+        tipo_producao,
+        usuario,
+    )
+    if not fila:
+        raise RuntimeError("Não foi possível criar item na fila_apontamento_totvs.")
+
+    # Proteção adicional para conflito 409: se o POST recuperou uma fila
+    # anteriormente removida, reabre o próprio registro em vez de criar outro.
+    if normalizar_status_fila(fila.get("status")) == "removido":
+        fila = reativar_item_fila_totvs(
+            fila,
+            numero_serie=numero_serie,
+            op=op,
+            tipo_producao=tipo_producao,
+            usuario=usuario,
+        )
+    return fila
+
+
+
+def executar_apontamento_fila_totvs(fila_item, username, password, linha_atual=None):
+    fila_id = int(fila_item["id"])
+    # Na linha EIXO o apontamento_id é UUID. Preserve como texto.
+    apontamento_id = _normaliza_codigo(fila_item.get("apontamento_id"))
+    numero_serie = _normaliza_codigo(fila_item.get("numero_serie"))
+    op = normalizar_op_totvs(fila_item.get("op"))
+    tipo_producao = _normaliza_codigo(fila_item.get("tipo_producao"))
+    usuario = _normaliza_codigo(fila_item.get("usuario")) or _normaliza_codigo(username)
+    tentativas = int(fila_item.get("tentativas") or 0) + 1
+    linha_resolvida = resolver_linha(linha_atual, tipo_producao)
+
+    sucesso, retorno = apontar_op_totvs(op, numero_serie, username, password)
+
+    if retorno.get("erro"):
+        atualizar_item_fila(
+            fila_id,
+            {
+                "status": "erro",
+                "tentativas": tentativas,
+                "ultimo_erro": retorno["erro"],
+                "resposta_api": retorno["erro"],
+            },
+        )
+        atualizar_status_apontamento(apontamento_id, "erro", linha=linha_resolvida, tipo_producao=tipo_producao, numero_serie=numero_serie, op=op)
+        return {
+            "producao_status": "OK",
+            "totvs_status": "ERRO",
+            "texto": f"PRODUÇÃO: OK\nTOTVS: ERRO\n\n{retorno['erro']}",
+            "numero_serie": numero_serie,
+            "op": op,
+            "tipo": tipo_producao,
+        }
+
+    resposta_json = json.dumps(
+        {
+            "url": retorno.get("url"),
+            "payload": retorno.get("payload"),
+            "status_code": retorno.get("status_code"),
+            "headers": retorno.get("headers"),
+            "body": retorno.get("body"),
+            "body_json": retorno.get("body_json"),
+            "mensagem_amigavel": retorno.get("mensagem_amigavel"),
+            "mensagem_tela": retorno.get("mensagem_tela"),
+            "itens_estoque": retorno.get("itens_estoque", []),
+            "lote_ja_apontado": bool(retorno.get("lote_ja_apontado")),
+        },
+        ensure_ascii=False,
+        indent=2,
+    )
+
+    if sucesso:
+        atualizar_item_fila(
+            fila_id,
+            {
+                "status": "enviado",
+                "tentativas": tentativas,
+                "ultimo_erro": None,
+                "resposta_api": resposta_json,
+            },
+        )
+        atualizar_status_apontamento(apontamento_id, "apontado", linha=linha_resolvida, tipo_producao=tipo_producao, numero_serie=numero_serie, op=op)
+        status_totvs_tela = (
+            "TOTVS: OK - LOTE JÁ APONTADO\n"
+            if retorno.get("lote_ja_apontado")
+            else "TOTVS: OK\n"
+        )
+        return {
+            "producao_status": "OK",
+            "totvs_status": "OK",
+            "texto": (
+                "PRODUÇÃO: OK\n"
+                f"{status_totvs_tela}"
+                f"HTTP TOTVS: {retorno.get('status_code')}\n\n"
+                f"Retorno TOTVS:\n{retorno.get('mensagem_tela') or retorno.get('mensagem_amigavel') or 'OK'}"
+            ),
+            "numero_serie": numero_serie,
+            "op": op,
+            "tipo": tipo_producao,
+        }
+
+    atualizar_item_fila(
+        fila_id,
+        {
+            "status": "erro",
+            "tentativas": tentativas,
+            "ultimo_erro": retorno.get("mensagem_amigavel") or "Erro no TOTVS",
+            "resposta_api": resposta_json,
+        },
+    )
+    atualizar_status_apontamento(apontamento_id, "erro", linha=linha_resolvida, tipo_producao=tipo_producao, numero_serie=numero_serie, op=op)
+
+    itens = retorno.get("itens_estoque", [])
+    if itens:
+        salvar_ocorrencias_apontamento_totvs(
+            numero_serie=numero_serie,
+            op=op,
+            tipo_producao=tipo_producao,
+            usuario=usuario,
+            itens_estoque=itens,
+            resposta_api=resposta_json,
+            tentativas=tentativas,
+        )
+
+    return {
+        "producao_status": "OK",
+        "totvs_status": "ERRO",
+        "texto": (
+            "PRODUÇÃO: OK\n"
+            "TOTVS: ERRO\n"
+            f"HTTP TOTVS: {retorno.get('status_code')}\n\n"
+            f"Retorno TOTVS:\n{retorno.get('mensagem_tela') or retorno.get('mensagem_amigavel') or 'Erro'}"
+        ),
+        "numero_serie": numero_serie,
+        "op": op,
+        "tipo": tipo_producao,
+    }
+
+
+def mensagem_http_totvs(status_code, retorno=None):
+    """Traduz erros HTTP mais comuns da API TOTVS para mensagem clara na tela."""
+    try:
+        status_code = int(status_code or 0)
+    except Exception:
+        status_code = 0
+
+    if status_code == 401:
+        return "HTTP TOTVS: 401 - Não autorizado. Verifique usuário/senha TOTVS ou permissão do usuário no Protheus."
+    if status_code == 403:
+        return "HTTP TOTVS: 403 - Acesso negado. Usuário autenticou, mas não tem permissão para esta rotina."
+    if status_code == 404:
+        return "HTTP TOTVS: 404 - Endpoint não encontrado. Confira TOTVS_API_BASE no teste.env."
+    if status_code >= 500:
+        return f"HTTP TOTVS: {status_code} - Erro interno no serviço TOTVS. Tente novamente e, se persistir, acione TI/TOTVS."
+    if status_code:
+        return f"HTTP TOTVS: {status_code}"
+    return "HTTP TOTVS: sem resposta HTTP"
+
+
+def resumo_retorno_totvs(retorno):
+    if not isinstance(retorno, dict):
+        return str(retorno or "Sem retorno")
+    status_code = retorno.get("status_code")
+    base = mensagem_http_totvs(status_code, retorno)
+    detalhe = (
+        retorno.get("mensagem_tela")
+        or retorno.get("mensagem_amigavel")
+        or retorno.get("erro")
+        or retorno.get("body")
+        or "Sem detalhe retornado."
+    )
+    detalhe = limpar_mensagem_totvs(detalhe)
+    if detalhe and detalhe != "Sem conteúdo":
+        return f"{base}\n\nRetorno TOTVS:\n{detalhe}"
+    return base
 
 
 def executar_apontamento_totvs_checklist(item_apontamento, usuario, origem="CHECKLIST_CONFORME"):
     """
-    Executa o apontamento TOTVS somente após liberação da qualidade.
-    Mesma base do app de apontamento:
-    - login TOTVS da tela inicial;
-    - HTTPBasicAuth;
-    - payload quant=1, lotectl=série, op=OP;
-    - POST em {TOTVS_API_BASE}/NEW;
-    - erro de negócio tratado mesmo quando HTTP volta 200.
+    Usa exclusivamente a rotina do app normal:
+    fila_apontamento_totvs -> executar_apontamento_fila_totvs -> atualização da fila e produção.
+    Não grava em checklist_apontamento_totvs_log.
     """
     numero_serie = _normaliza_codigo(item_apontamento.get("numero_serie"))
-    op = _normaliza_codigo(item_apontamento.get("op"))
+    op = normalizar_op_totvs(item_apontamento.get("op"))
 
     if not numero_serie or not op:
         return False, "OP ou número de série vazio. Apontamento TOTVS bloqueado."
@@ -1180,35 +2082,42 @@ def executar_apontamento_totvs_checklist(item_apontamento, usuario, origem="CHEC
     except Exception:
         pass
 
-    # Fallback apenas para teste local fora do APK.
     user = user or TOTVS_USERNAME
     password = password or TOTVS_PASSWORD
 
     if not user or not password:
         return False, "Login TOTVS não informado. Faça login novamente com usuário e senha do TOTVS."
 
-    sucesso, retorno = apontar_op_totvs(op, numero_serie, user, password)
-    payload = retorno.get("payload") if isinstance(retorno, dict) else {"quant": 1, "lotectl": numero_serie, "op": op}
-    status_code = retorno.get("status_code") if isinstance(retorno, dict) else 0
-    registrar_log_apontamento_checklist(item_apontamento, usuario or user, origem, sucesso, status_code, payload, retorno)
+    try:
+        fila = garantir_fila_totvs_para_checklist(item_apontamento, usuario or user)
 
-    if retorno.get("erro") if isinstance(retorno, dict) else False:
-        return False, f"PRODUÇÃO: OK\nTOTVS: ERRO\n\n{retorno.get('erro')}"
+        if fila_totvs_enviada_valida(fila):
+            detalhe = (
+                "PRODUÇÃO: OK\n"
+                "TOTVS: OK\n\n"
+                "Apontamento já estava concluído na fila_apontamento_totvs."
+            )
+            return True, detalhe
 
-    if sucesso:
-        return True, (
+        resultado = executar_apontamento_fila_totvs(
+            fila,
+            user,
+            password,
+            linha_atual=linha_atual_app(),
+        )
+        sucesso = _normaliza_codigo(resultado.get("totvs_status")).upper() == "OK"
+        detalhe = resultado.get("texto") or ""
+
+        # Não grava log paralelo. O status e o retorno ficam exclusivamente
+        # na fila_apontamento_totvs, igual ao app normal de apontamento.
+        return sucesso, detalhe
+    except Exception as e:
+        return False, (
             "PRODUÇÃO: OK\n"
-            "TOTVS: OK\n"
-            f"HTTP TOTVS: {status_code}\n\n"
-            f"Retorno TOTVS:\n{retorno.get('mensagem_tela') or retorno.get('mensagem_amigavel') or 'OK'}"
+            "TOTVS: ERRO\n\n"
+            f"Falha ao executar a rotina normal de apontamento: {e}"
         )
 
-    return False, (
-        "PRODUÇÃO: OK\n"
-        "TOTVS: ERRO\n"
-        f"HTTP TOTVS: {status_code}\n\n"
-        f"Retorno TOTVS:\n{retorno.get('mensagem_tela') or retorno.get('mensagem_amigavel') or 'Erro'}"
-    )
 
 
 def produto_conforme_por_respostas(respostas, total_itens):
@@ -1239,7 +2148,7 @@ def itens_nao_conformes_checklist(item_apontamento, respostas, complementos):
 def criar_fila_retrabalho_checklist(item_apontamento, respostas, complementos, usuario):
     """Cria um registro por item Não Conforme. Duplicidades abertas são ignoradas."""
     numero_serie = _normaliza_codigo(item_apontamento.get("numero_serie"))
-    op = _normaliza_codigo(item_apontamento.get("op"))
+    op = normalizar_op_totvs(item_apontamento.get("op"))
     tipo = _normaliza_codigo(item_apontamento.get("tipo_producao")).upper()
     linha = linha_atual_app()
     apontamento_id = item_apontamento.get("id")
@@ -1289,18 +2198,15 @@ def criar_fila_retrabalho_checklist(item_apontamento, respostas, complementos, u
 
 def processar_fluxo_pos_checklist(item_apontamento, respostas, complementos, usuario):
     """
-    Salva o checklist e aplica o gate:
-    - Conforme: executa apontamento TOTVS.
-    - Não Conforme: bloqueia TOTVS e envia itens NC para Retrabalho.
+    Salva o checklist e aplica o gate da qualidade.
+    A partir desta versão, checklist CONFORME não chama a API automaticamente.
+    Ele fecha como OK-REVISADO e libera o botão APONTAR na lista.
     """
     salvar_checklist_supabase(item_apontamento, respostas, complementos, usuario)
     total = len(perguntas_por_tipo(item_apontamento.get("tipo_producao")))
 
     if produto_conforme_por_respostas(respostas, total):
-        sucesso, detalhe = executar_apontamento_totvs_checklist(item_apontamento, usuario, origem="CHECKLIST_CONFORME")
-        if not sucesso:
-            raise RuntimeError("Checklist CONFORME salvo, porém o apontamento TOTVS falhou. " + detalhe)
-        return "Checklist CONFORME salvo. Apontamento TOTVS executado com sucesso.\n" + detalhe
+        return "Checklist CONFORME salvo. Produto fechado como OK-REVISADO e liberado para APONTAR."
 
     qtd_retrabalho = criar_fila_retrabalho_checklist(item_apontamento, respostas, complementos, usuario)
     return (
@@ -1723,6 +2629,59 @@ def carregar_pendentes_antigos_5dias(linha=None):
     return [item for item in itens if not item.get("inspecionado")]
 
 
+def _data_hora_dentro_janela_utc(valor, inicio_utc, fim_utc):
+    """Retorna True quando a data/hora pertence à janela operacional informada."""
+    if not valor:
+        return False
+    try:
+        dt = datetime.datetime.fromisoformat(str(valor).replace("Z", "+00:00"))
+        if dt.tzinfo is None:
+            dt = dt.replace(tzinfo=datetime.timezone.utc)
+        dt = dt.astimezone(datetime.timezone.utc)
+
+        inicio = datetime.datetime.fromisoformat(str(inicio_utc).replace("Z", "+00:00"))
+        fim = datetime.datetime.fromisoformat(str(fim_utc).replace("Z", "+00:00"))
+        if inicio.tzinfo is None:
+            inicio = inicio.replace(tzinfo=datetime.timezone.utc)
+        if fim.tzinfo is None:
+            fim = fim.replace(tzinfo=datetime.timezone.utc)
+
+        return inicio.astimezone(datetime.timezone.utc) <= dt < fim.astimezone(datetime.timezone.utc)
+    except Exception:
+        return False
+
+
+def carregar_itens_para_apontar(linha=None, dias=5, data_base=None):
+    """
+    Busca os itens da data operacional escolhida na aba APONTAR.
+
+    A data representa a janela das 06:00 do dia selecionado até 02:00 do dia seguinte.
+    Para a linha EIXO, somente OPs terminadas em 01 são disponibilizadas nessa aba.
+
+    O parâmetro ``dias`` foi mantido apenas por compatibilidade com chamadas antigas.
+    """
+    linha_norm = _normaliza_codigo(linha or linha_atual_app()).upper()
+    data_base = _parse_data_operacional(data_base or _data_base_operacional())
+    inicio_utc, fim_utc = _janela_operacional_utc_por_data_base(data_base)
+
+    itens = carregar_itens_inspecao_periodo(
+        linha=linha_norm,
+        inicio_utc=inicio_utc,
+        fim_utc=fim_utc,
+    )
+
+    if linha_norm == "EIXO":
+        itens = [
+            item for item in itens
+            if normalizar_op_totvs(item.get("op")).endswith("01")
+        ]
+
+    for item in itens:
+        item["data_base_filtro"] = data_base.isoformat()
+        item["eh_data_operacional_filtrada"] = True
+
+    return itens
+
 def carregar_retrabalho_aberto(linha=None):
     linha = _normaliza_codigo(linha or linha_atual_app()).upper()
     params = {
@@ -1764,10 +2723,189 @@ def agrupar_retrabalho_por_produto(rows):
     return grupos
 
 
+
+def _chave_fluxo(numero_serie, op, tipo_producao):
+    return (
+        _normaliza_codigo(numero_serie),
+        _normaliza_codigo(op),
+        _normaliza_codigo(tipo_producao).upper(),
+    )
+
+
+def enriquecer_itens_com_status_fluxo(itens, linha=None):
+    """
+    Complementa a lista com:
+    - bloqueado_retrabalho: existe NC aberto;
+    - apontado_totvs: status ENVIADO na fila_apontamento_totvs;
+    - pode_apontar: checklist salvo, sem retrabalho aberto e ainda não apontado.
+
+    A fila possui apontamento_id BIGINT. IDs UUID do EIXO são convertidos para
+    uma chave BIGINT negativa e estável antes da consulta.
+    """
+    itens = list(itens or [])
+    if not itens:
+        return itens
+
+    series = []
+    chaves_fila = []
+    chave_por_item = {}
+
+    for item in itens:
+        serie = _normaliza_codigo(item.get("numero_serie"))
+        if serie and serie not in series:
+            series.append(serie)
+
+        aid_original = _normaliza_codigo(item.get("id") or item.get("apontamento_id"))
+        chave = chave_apontamento_fila_totvs(aid_original)
+        chave_por_item[id(item)] = chave
+        if chave is not None and chave not in chaves_fila:
+            chaves_fila.append(chave)
+
+    retrabalho_aberto = set()
+    for i in range(0, len(series), 200):
+        lote = series[i:i + 200]
+        if not lote:
+            continue
+        try:
+            rows = supabase_get(
+                TABELA_RETRABALHO_CHECKLIST,
+                {
+                    "select": "numero_serie,op,tipo_producao,status_retrabalho",
+                    "numero_serie": f"in.({','.join(lote)})",
+                    "status_retrabalho": "in.(PENDENTE,REPROVADO_NOVAMENTE)",
+                    "limit": "5000",
+                },
+            )
+        except Exception:
+            rows = []
+        for row in rows or []:
+            retrabalho_aberto.add(
+                _chave_fluxo(
+                    row.get("numero_serie"),
+                    row.get("op"),
+                    row.get("tipo_producao"),
+                )
+            )
+
+    fila_por_chave = {}
+    filas_por_fluxo = {}
+    apontados_chaves = set()
+    apontados_fluxos = set()
+
+    for i in range(0, len(chaves_fila), 200):
+        lote = chaves_fila[i:i + 200]
+        if not lote:
+            continue
+        try:
+            filas = supabase_get(
+                "fila_apontamento_totvs",
+                {
+                    "select": "id,apontamento_id,numero_serie,op,tipo_producao,status,ultimo_erro,resposta_api,data_hora,tentativas",
+                    "apontamento_id": f"in.({','.join(str(x) for x in lote)})",
+                    "order": "id.desc",
+                    "limit": "5000",
+                },
+            )
+        except Exception:
+            filas = []
+
+        for fila in filas or []:
+            chave = chave_apontamento_fila_totvs(fila.get("apontamento_id"))
+            fluxo = _chave_fluxo(
+                fila.get("numero_serie"),
+                fila.get("op"),
+                fila.get("tipo_producao"),
+            )
+
+            if (
+                normalizar_status_fila(fila.get("status")) == "enviado"
+                and not fila_totvs_enviada_valida(fila)
+            ):
+                fila = marcar_fila_enviada_invalida_como_erro(
+                    fila,
+                    numero_serie=fila.get("numero_serie"),
+                    op=fila.get("op"),
+                    tipo_producao=fila.get("tipo_producao"),
+                    linha=linha,
+                )
+
+            if chave is not None and chave not in fila_por_chave:
+                fila_por_chave[chave] = fila
+            if fluxo not in filas_por_fluxo:
+                filas_por_fluxo[fluxo] = fila
+
+            if (
+                normalizar_status_fila(fila.get("status")) == "enviado"
+                and fila_totvs_enviada_valida(fila)
+            ):
+                if chave is not None:
+                    apontados_chaves.add(chave)
+                apontados_fluxos.add(fluxo)
+
+    for i in range(0, len(series), 200):
+        lote = series[i:i + 200]
+        if not lote:
+            continue
+        try:
+            filas = supabase_get(
+                "fila_apontamento_totvs",
+                {
+                    "select": "id,apontamento_id,numero_serie,op,tipo_producao,status,ultimo_erro,resposta_api,data_hora,tentativas",
+                    "numero_serie": f"in.({','.join(lote)})",
+                    "order": "id.desc",
+                    "limit": "5000",
+                },
+            )
+        except Exception:
+            filas = []
+
+        for fila in filas or []:
+            fluxo = _chave_fluxo(
+                fila.get("numero_serie"),
+                fila.get("op"),
+                fila.get("tipo_producao"),
+            )
+            if fluxo not in filas_por_fluxo:
+                filas_por_fluxo[fluxo] = fila
+            if (
+                normalizar_status_fila(fila.get("status")) == "enviado"
+                and fila_totvs_enviada_valida(fila)
+            ):
+                apontados_fluxos.add(fluxo)
+
+    for item in itens:
+        fluxo = _chave_fluxo(
+            item.get("numero_serie"),
+            item.get("op"),
+            item.get("tipo_producao"),
+        )
+        chave = chave_por_item.get(id(item))
+
+        bloqueado = fluxo in retrabalho_aberto
+        apontado = (
+            (chave is not None and chave in apontados_chaves)
+            or fluxo in apontados_fluxos
+        )
+        fila = fila_por_chave.get(chave) if chave is not None else None
+        if not fila:
+            fila = filas_por_fluxo.get(fluxo, {})
+
+        item["bloqueado_retrabalho"] = bloqueado
+        item["apontado_totvs"] = apontado
+        item["ultimo_log_totvs"] = fila or {}
+        item["pode_apontar"] = (
+            bool(item.get("inspecionado"))
+            and not bloqueado
+            and not apontado
+        )
+
+    return itens
+
+
 def salvar_checklist_supabase(item_apontamento, respostas, complementos, usuario):
     numero_serie = _normaliza_codigo(item_apontamento.get("numero_serie"))
     tipo_producao = _normaliza_codigo(item_apontamento.get("tipo_producao")).upper()
-    op = _normaliza_codigo(item_apontamento.get("op"))
+    op = normalizar_op_totvs(item_apontamento.get("op"))
     usuario = _normaliza_codigo(usuario) or "Operador_Logado"
     perguntas = perguntas_por_tipo(tipo_producao)
     keys = item_keys_por_tipo(tipo_producao)
@@ -2113,6 +3251,77 @@ class StatusBox(BoxLayout):
         self.lbl.text = self.text or ""
 
 
+class ApiStatusBox(BoxLayout):
+    """Caixa maior e rolável usada somente para o retorno do apontamento TOTVS."""
+    text = StringProperty("")
+
+    def __init__(self, **kwargs):
+        texto_inicial = kwargs.pop("text", "")
+        super().__init__(orientation="vertical", **kwargs)
+        self.text = texto_inicial
+        self._radius = 16
+
+        with self.canvas.before:
+            self._fill = Color(1, 1, 1, 1)
+            self._rect = RoundedRectangle(pos=self.pos, size=self.size, radius=[self._radius] * 4)
+            self._bc = Color(*CARD_BORDER)
+            self._line = Line(
+                rounded_rectangle=(self.x, self.y, self.width, self.height, self._radius),
+                width=1.15,
+            )
+
+        self.scroll = ScrollView(
+            do_scroll_x=False,
+            do_scroll_y=True,
+            bar_width=dp(5),
+            scroll_type=["bars", "content"],
+        )
+        self.lbl = Label(
+            text=self.text,
+            color=TEXT_DARK,
+            halign="left",
+            valign="top",
+            padding=(dp(10), dp(8)),
+            size_hint_y=None,
+            font_size="13sp",
+        )
+        self.lbl.bind(width=self._ajustar_largura_texto)
+        self.lbl.bind(texture_size=self._ajustar_altura_texto)
+        self.scroll.add_widget(self.lbl)
+        self.add_widget(self.scroll)
+
+        self.bind(pos=self._update_bg, size=self._update_bg)
+        self.bind(text=self._update_text)
+        Clock.schedule_once(self._sincronizar_texto, 0)
+
+    def _update_bg(self, *_):
+        self._rect.pos = self.pos
+        self._rect.size = self.size
+        self._line.rounded_rectangle = (
+            self.x,
+            self.y,
+            self.width,
+            self.height,
+            self._radius,
+        )
+
+    def _ajustar_largura_texto(self, inst, largura):
+        inst.text_size = (max(dp(40), largura - dp(20)), None)
+
+    def _ajustar_altura_texto(self, inst, texture_size):
+        inst.height = max(dp(42), texture_size[1] + dp(18))
+
+    def _sincronizar_texto(self, *_):
+        self.lbl.text_size = (max(dp(40), self.scroll.width - dp(20)), None)
+        self.lbl.texture_update()
+        self._ajustar_altura_texto(self.lbl, self.lbl.texture_size)
+        self.scroll.scroll_y = 1
+
+    def _update_text(self, *_):
+        self.lbl.text = self.text or ""
+        Clock.schedule_once(self._sincronizar_texto, 0)
+
+
 class StatusSelectButton(Button):
     def __init__(self, label, value, normal_color, **kwargs):
         super().__init__(
@@ -2403,50 +3612,195 @@ class LoginScreen(BaseScreen):
 
 class PendentesScreen(BaseScreen):
     busy = BooleanProperty(False)
+
     def __init__(self, modo="HOJE", **kwargs):
         self.modo = _normaliza_codigo(modo).upper() or "HOJE"
         super().__init__(**kwargs)
+
+        self.itens_visiveis = []
+        self.selecionados = set()
+        self._botoes_selecao = {}
+        self.data_filtro = _data_base_operacional()
+
         outer = BoxLayout(orientation="vertical", padding=dp(16), spacing=dp(14))
         self.add_widget(outer)
-        topo = GradientCard(orientation="horizontal", size_hint_y=None, height=dp(86), padding=dp(16), spacing=dp(8))
+
+        topo = GradientCard(
+            orientation="vertical",
+            size_hint_y=None,
+            height=dp(132),
+            padding=dp(12),
+            spacing=dp(8),
+        )
         outer.add_widget(topo)
-        left = BoxLayout(orientation="vertical")
-        titulo = "Pendentes - Hoje" if self.modo == "HOJE" else "Pendentes - 5 dias"
-        self.lbl_title = Label(text=titulo, font_size="24sp", color=TEXT_LIGHT, halign="left", valign="middle")
+
+        if self.modo == "HOJE":
+            titulo = "Pendentes - Hoje"
+        elif self.modo == "APONTAR":
+            titulo = "Apontar no TOTVS"
+        else:
+            titulo = "Pendentes - 5 dias"
+
+        self.lbl_title = Label(
+            text=titulo,
+            font_size="20sp",
+            color=TEXT_LIGHT,
+            bold=True,
+            halign="left",
+            valign="middle",
+            size_hint_y=None,
+            height=dp(30),
+        )
         self.lbl_title.bind(size=lambda inst, val: setattr(inst, "text_size", val))
-        self.lbl_user = Label(text="", font_size="13sp", color=(0.86, 0.92, 0.98, 1), halign="left", valign="middle")
+
+        self.lbl_user = Label(
+            text="",
+            font_size="12sp",
+            color=(0.86, 0.92, 0.98, 1),
+            halign="left",
+            valign="middle",
+            size_hint_y=None,
+            height=dp(22),
+        )
         self.lbl_user.bind(size=lambda inst, val: setattr(inst, "text_size", val))
-        left.add_widget(self.lbl_title)
-        left.add_widget(self.lbl_user)
-        btn_hoje = StyledButton("Hoje", primary=False, size_hint_x=None, width=dp(92))
+        topo.add_widget(self.lbl_title)
+        topo.add_widget(self.lbl_user)
+
+        nav = BoxLayout(orientation="horizontal", spacing=dp(6), size_hint_y=None, height=dp(50))
+        btn_hoje = StyledButton("Hoje", primary=False, size_hint_x=1)
         btn_hoje.bind(on_release=lambda *_: setattr(self.manager, "current", "pendentes_hoje"))
-        btn_antigos = StyledButton("Pendentes", primary=False, size_hint_x=None, width=dp(118))
+        btn_antigos = StyledButton("Pendentes", primary=False, size_hint_x=1.15)
         btn_antigos.bind(on_release=lambda *_: setattr(self.manager, "current", "pendentes"))
-        btn_retrabalho = StyledButton("Retrabalho", primary=False, size_hint_x=None, width=dp(126))
+        btn_retrabalho = StyledButton("Retrabalho", primary=False, size_hint_x=1.18)
         btn_retrabalho.bind(on_release=lambda *_: setattr(self.manager, "current", "retrabalho"))
-        btn_refresh = StyledButton("Atualizar", primary=False, size_hint_x=None, width=dp(110))
+        btn_apontar = StyledButton("Apontar", primary=False, size_hint_x=1.05)
+        btn_apontar.bind(on_release=lambda *_: setattr(self.manager, "current", "apontar"))
+        btn_refresh = StyledButton("Atualizar", primary=False, size_hint_x=1.05)
         btn_refresh.bind(on_release=lambda *_: self.refresh())
-        btn_sair = StyledButton("Sair", primary=False, size_hint_x=None, width=dp(90))
+        btn_sair = StyledButton("Sair", primary=False, size_hint_x=0.80)
         btn_sair.bind(on_release=lambda *_: self.logout())
-        topo.add_widget(left)
-        topo.add_widget(btn_hoje)
-        topo.add_widget(btn_antigos)
-        topo.add_widget(btn_retrabalho)
-        topo.add_widget(btn_refresh)
-        topo.add_widget(btn_sair)
-        info = Card(orientation="vertical", padding=dp(12), spacing=dp(6), size_hint_y=None, height=dp(78))
+
+        nav.add_widget(btn_hoje)
+        nav.add_widget(btn_antigos)
+        nav.add_widget(btn_retrabalho)
+        nav.add_widget(btn_apontar)
+        nav.add_widget(btn_refresh)
+        nav.add_widget(btn_sair)
+        topo.add_widget(nav)
+
+        # Filtro exclusivo da aba APONTAR.
+        self.filtro_data_card = None
+        self.input_data_filtro = None
+        self.lbl_selecao = None
+        self.btn_apontar_selecionados = None
+
+        if self.modo == "APONTAR":
+            filtro = Card(
+                orientation="vertical",
+                padding=dp(10),
+                spacing=dp(7),
+                size_hint_y=None,
+                height=dp(112),
+            )
+            self.filtro_data_card = filtro
+            outer.add_widget(filtro)
+
+            linha_data = BoxLayout(orientation="horizontal", spacing=dp(7), size_hint_y=None, height=dp(44))
+            lbl_data = Label(
+                text="Data operacional:",
+                color=TEXT_DARK,
+                bold=True,
+                halign="left",
+                valign="middle",
+                size_hint_x=0.20,
+            )
+            lbl_data.bind(size=lambda inst, val: setattr(inst, "text_size", val))
+
+            btn_anterior = StyledButton("<", primary=False, size_hint_x=0.08, height=dp(42))
+            btn_anterior.bind(on_release=lambda *_: self.alterar_data_filtro(-1))
+
+            self.input_data_filtro = StyledInput(
+                hint="DD/MM/AAAA",
+                navy=False,
+                text=_fmt_data_operacional(self.data_filtro),
+                size_hint_x=0.25,
+                height=dp(42),
+            )
+
+            btn_proximo = StyledButton(">", primary=False, size_hint_x=0.08, height=dp(42))
+            btn_proximo.bind(on_release=lambda *_: self.alterar_data_filtro(1))
+
+            btn_hoje_filtro = StyledButton("Hoje", primary=False, size_hint_x=0.14, height=dp(42))
+            btn_hoje_filtro.bind(on_release=lambda *_: self.usar_data_operacional_atual())
+
+            btn_filtrar = StyledButton("FILTRAR", primary=True, size_hint_x=0.20, height=dp(42))
+            btn_filtrar.bind(on_release=lambda *_: self.aplicar_filtro_data())
+
+            linha_data.add_widget(lbl_data)
+            linha_data.add_widget(btn_anterior)
+            linha_data.add_widget(self.input_data_filtro)
+            linha_data.add_widget(btn_proximo)
+            linha_data.add_widget(btn_hoje_filtro)
+            linha_data.add_widget(btn_filtrar)
+            filtro.add_widget(linha_data)
+
+            linha_acoes = BoxLayout(orientation="horizontal", spacing=dp(7), size_hint_y=None, height=dp(44))
+            self.lbl_selecao = Label(
+                text="0 item(ns) selecionado(s)",
+                color=TEXT_DARK,
+                bold=True,
+                halign="left",
+                valign="middle",
+                size_hint_x=0.42,
+            )
+            self.lbl_selecao.bind(size=lambda inst, val: setattr(inst, "text_size", val))
+
+            btn_limpar = StyledButton("LIMPAR SELEÇÃO", primary=False, size_hint_x=0.22, height=dp(42))
+            btn_limpar.bind(on_release=lambda *_: self.limpar_selecao())
+
+            self.btn_apontar_selecionados = StyledButton(
+                "APONTAR SELECIONADOS",
+                primary=True,
+                size_hint_x=0.36,
+                height=dp(42),
+            )
+            self.btn_apontar_selecionados.bind(on_release=lambda *_: self.apontar_selecionados())
+
+            linha_acoes.add_widget(self.lbl_selecao)
+            linha_acoes.add_widget(btn_limpar)
+            linha_acoes.add_widget(self.btn_apontar_selecionados)
+            filtro.add_widget(linha_acoes)
+
+        info = Card(
+            orientation="vertical",
+            padding=dp(10),
+            spacing=dp(6),
+            size_hint_y=None,
+            height=dp(128),
+        )
         outer.add_widget(info)
-        self.status = StatusBox(text="Carregando pendentes do dia...")
+        self.status = ApiStatusBox(text="Carregando pendentes do dia...")
         info.add_widget(self.status)
+
         scroll = ScrollView(do_scroll_x=False)
         outer.add_widget(scroll)
-        self.pendentes_box = BoxLayout(orientation="vertical", size_hint_y=None, spacing=dp(8), padding=[0, 0, 0, dp(12)])
+        self.pendentes_box = BoxLayout(
+            orientation="vertical",
+            size_hint_y=None,
+            spacing=dp(8),
+            padding=[0, 0, 0, dp(12)],
+        )
         self.pendentes_box.bind(minimum_height=self.pendentes_box.setter("height"))
         scroll.add_widget(self.pendentes_box)
 
     def on_pre_enter(self, *args):
         app = App.get_running_app()
         self.lbl_user.text = f"Usuário TOTVS: {app.totvs_user or app.usuario or '-'} | Linha: {app.linha or '-'}"
+        if self.modo == "APONTAR" and self.input_data_filtro:
+            if not normalizar_texto(self.input_data_filtro.text):
+                self.data_filtro = _data_base_operacional()
+                self.input_data_filtro.text = _fmt_data_operacional(self.data_filtro)
+            self._atualizar_titulo_apontar()
         self.refresh()
 
     def logout(self):
@@ -2468,14 +3822,84 @@ class PendentesScreen(BaseScreen):
     def set_status(self, texto):
         self.status.text = texto
 
+    def _atualizar_titulo_apontar(self):
+        if self.modo != "APONTAR":
+            return
+        try:
+            data_txt = _fmt_data_operacional(self.data_filtro)
+        except Exception:
+            data_txt = normalizar_texto(getattr(self.input_data_filtro, "text", "")) or "-"
+        self.lbl_title.text = f"Apontar no TOTVS - {data_txt}"
+
+    def aplicar_filtro_data(self):
+        if self.busy:
+            return
+        try:
+            self.data_filtro = _parse_data_operacional(self.input_data_filtro.text)
+        except Exception as e:
+            self.set_status(str(e))
+            return
+        self.input_data_filtro.text = _fmt_data_operacional(self.data_filtro)
+        self.selecionados.clear()
+        self._atualizar_titulo_apontar()
+        self._atualizar_controles_selecao()
+        self.refresh()
+
+    def alterar_data_filtro(self, quantidade_dias):
+        if self.busy:
+            return
+        try:
+            base = _parse_data_operacional(self.input_data_filtro.text)
+        except Exception:
+            base = self.data_filtro or _data_base_operacional()
+        self.data_filtro = base + datetime.timedelta(days=int(quantidade_dias))
+        self.input_data_filtro.text = _fmt_data_operacional(self.data_filtro)
+        self.selecionados.clear()
+        self._atualizar_titulo_apontar()
+        self._atualizar_controles_selecao()
+        self.refresh()
+
+    def usar_data_operacional_atual(self):
+        if self.busy:
+            return
+        self.data_filtro = _data_base_operacional()
+        self.input_data_filtro.text = _fmt_data_operacional(self.data_filtro)
+        self.selecionados.clear()
+        self._atualizar_titulo_apontar()
+        self._atualizar_controles_selecao()
+        self.refresh()
+
     def refresh(self):
         if self.busy:
             return
+
+        if self.modo == "APONTAR":
+            try:
+                self.data_filtro = _parse_data_operacional(self.input_data_filtro.text)
+                self.input_data_filtro.text = _fmt_data_operacional(self.data_filtro)
+            except Exception as e:
+                self.set_status(str(e))
+                return
+
         self.busy = True
         if self.modo == "HOJE":
-            self.set_status(f"Buscando PENDENTES - HOJE na janela 06:00-02:00 da linha {App.get_running_app().linha}...")
+            self.set_status(
+                f"Buscando revisões pendentes de HOJE na janela 06:00-02:00 da linha "
+                f"{App.get_running_app().linha}..."
+            )
+        elif self.modo == "APONTAR":
+            data_txt = _fmt_data_operacional(self.data_filtro)
+            regra_eixo = " | somente OP final 01" if _normaliza_codigo(App.get_running_app().linha).upper() == "EIXO" else ""
+            self.set_status(
+                f"Buscando produtos liberados para APONTAR em {data_txt} "
+                f"(janela 06:00-02:00), linha {App.get_running_app().linha}{regra_eixo}..."
+            )
         else:
-            self.set_status(f"Buscando PENDENTES antigos: últimos 5 dias, ignorando a janela de hoje, linha {App.get_running_app().linha}...")
+            self.set_status(
+                f"Buscando PENDENTES antigos: últimos 5 dias, ignorando a janela de hoje, "
+                f"linha {App.get_running_app().linha}..."
+            )
+
         self.pendentes_box.clear_widgets()
         threading.Thread(target=self._worker_refresh, daemon=True).start()
 
@@ -2484,8 +3908,15 @@ class PendentesScreen(BaseScreen):
             app = App.get_running_app()
             if self.modo == "HOJE":
                 itens = carregar_itens_inspecao_dia(linha=app.linha)
+            elif self.modo == "APONTAR":
+                itens = carregar_itens_para_apontar(
+                    linha=app.linha,
+                    data_base=self.data_filtro,
+                )
             else:
                 itens = carregar_pendentes_antigos_5dias(linha=app.linha)
+
+            itens = enriquecer_itens_com_status_fluxo(itens, linha=app.linha)
             Clock.schedule_once(lambda dt: self._render_pendentes(itens), 0)
         except Exception as e:
             erro_msg = str(e)
@@ -2498,50 +3929,243 @@ class PendentesScreen(BaseScreen):
     def _render_pendentes(self, itens):
         self.busy = False
         self.pendentes_box.clear_widgets()
-
-        if not itens:
-            if self.modo == "HOJE":
-                self.set_status("Nenhum apontamento encontrado na janela 06:00-02:00 para esta linha.")
-            else:
-                self.set_status("Nenhum pendente antigo encontrado nos últimos 5 dias, ignorando a janela de hoje.")
-            return
+        self._botoes_selecao = {}
 
         if self.modo == "HOJE":
-            pendentes = [x for x in itens if not x.get("inspecionado")]
-            feitos = [x for x in itens if x.get("inspecionado")]
-            if pendentes:
-                self.set_status(f"{len(pendentes)} pendente(s) de revisão hoje. {len(feitos)} já revisado(s) na janela 06:00-02:00.")
+            itens_ordenados = [x for x in itens if not x.get("inspecionado")]
+            if itens_ordenados:
+                self.set_status(f"{len(itens_ordenados)} produto(s) aguardando revisão hoje.")
             else:
-                self.set_status(f"✅ Todos os {len(itens)} apontamento(s) da janela de hoje já têm checklist salvo.")
-            itens_ordenados = pendentes + feitos
+                self.set_status(
+                    "✅ Nenhuma revisão pendente na janela de hoje. "
+                    "Os produtos revisados e liberados ficam na aba APONTAR."
+                )
+
+        elif self.modo == "APONTAR":
+            aguardando = [x for x in itens if x.get("pode_apontar")]
+            historico_data = [x for x in itens if x.get("apontado_totvs")]
+            itens_ordenados = aguardando + historico_data
+
+            chaves_disponiveis = {self._key_item_lista(x) for x in aguardando}
+            self.selecionados.intersection_update(chaves_disponiveis)
+
+            data_txt = _fmt_data_operacional(self.data_filtro)
+            regra_eixo = " Somente OPs terminadas em 01 são exibidas para EIXO." if _normaliza_codigo(App.get_running_app().linha).upper() == "EIXO" else ""
+            if itens_ordenados:
+                self.set_status(
+                    f"Data operacional {data_txt} (06:00-02:00): "
+                    f"{len(aguardando)} aguardando apontamento | "
+                    f"{len(historico_data)} OK-APONTADO(s). "
+                    "Selecione manualmente os produtos e use APONTAR SELECIONADOS."
+                    f"{regra_eixo}"
+                )
+            else:
+                self.set_status(
+                    f"Nenhum produto liberado ou apontado na data operacional {data_txt}."
+                    f"{regra_eixo}"
+                )
+
         else:
-            pendentes = list(itens)
-            feitos = []
-            self.set_status(f"{len(pendentes)} pendente(s) antigo(s) sem revisão nos últimos 5 dias. A janela de hoje foi ignorada.")
-            itens_ordenados = pendentes
+            itens_ordenados = list(itens)
+            if itens_ordenados:
+                self.set_status(
+                    f"{len(itens_ordenados)} pendente(s) antigo(s) sem revisão nos últimos 5 dias. "
+                    "A janela de hoje foi ignorada."
+                )
+            else:
+                self.set_status(
+                    "Nenhum pendente antigo encontrado nos últimos 5 dias, ignorando a janela de hoje."
+                )
+
+        self.itens_visiveis = itens_ordenados
+        self._atualizar_controles_selecao()
+
+        if not itens_ordenados:
+            return
 
         for item in itens_ordenados:
             revisado = bool(item.get("inspecionado"))
-            card = Card(orientation="horizontal", padding=dp(12), spacing=dp(8), size_hint_y=None, height=dp(82))
-            status_txt = "[color=339955][b]OK - REVISADO[/b][/color]" if revisado else "[color=D88C00][b]PENDENTE[/b][/color]"
+            apontado = bool(item.get("apontado_totvs"))
+            retrabalho = bool(item.get("bloqueado_retrabalho"))
+            pode_apontar = bool(item.get("pode_apontar"))
+
+            card = Card(
+                orientation="horizontal",
+                padding=dp(12),
+                spacing=dp(8),
+                size_hint_y=None,
+                height=dp(86),
+            )
+
+            if apontado:
+                status_txt = "[color=339955][b]OK - APONTADO[/b][/color]"
+            elif retrabalho:
+                status_txt = "[color=D82222][b]RETRABALHO[/b][/color]"
+            elif revisado:
+                status_txt = "[color=339955][b]OK - REVISADO[/b][/color]"
+            else:
+                status_txt = "[color=D88C00][b]PENDENTE[/b][/color]"
+
             texto = (
                 f"[b]Série:[/b] {item.get('numero_serie')}   {status_txt}\n"
-                f"[b]OP:[/b] {item.get('op') or '-'}   [b]Tipo:[/b] {item.get('tipo_producao') or '-'}   [b]Hora:[/b] {item.get('data_fmt') or '-'}"
+                f"[b]OP:[/b] {item.get('op') or '-'}   "
+                f"[b]Tipo:[/b] {item.get('tipo_producao') or '-'}   "
+                f"[b]Hora:[/b] {item.get('data_fmt') or '-'}"
             )
-            lbl = Label(text=texto, markup=True, color=TEXT_DARK, halign="left", valign="middle", size_hint_x=0.74)
+
+            lbl = Label(
+                text=texto,
+                markup=True,
+                color=TEXT_DARK,
+                halign="left",
+                valign="middle",
+                size_hint_x=0.70,
+            )
             lbl.bind(size=lambda inst, val: setattr(inst, "text_size", val))
             card.add_widget(lbl)
 
-            if revisado:
-                ok = Label(text="OK", color=SUCCESS, bold=True, font_size="20sp", halign="center", valign="middle", size_hint_x=0.26)
-                ok.bind(size=lambda inst, val: setattr(inst, "text_size", val))
-                card.add_widget(ok)
+            if self.modo == "APONTAR":
+                if pode_apontar:
+                    chave = self._key_item_lista(item)
+                    selecionado = chave in self.selecionados
+                    btn = StyledButton(
+                        "SELECIONADO ✓" if selecionado else "SELECIONAR",
+                        primary=selecionado,
+                        size_hint_x=0.30,
+                        height=dp(54),
+                    )
+                    btn.bind(on_release=lambda _, x=item: self.alternar_selecao(x))
+                    self._botoes_selecao[chave] = btn
+                    card.add_widget(btn)
+                else:
+                    ok = Label(
+                        text="OK",
+                        color=SUCCESS,
+                        bold=True,
+                        font_size="18sp",
+                        halign="center",
+                        valign="middle",
+                        size_hint_x=0.30,
+                    )
+                    ok.bind(size=lambda inst, val: setattr(inst, "text_size", val))
+                    card.add_widget(ok)
             else:
-                btn = StyledButton("Revisar", primary=True, size_hint_x=0.26, height=dp(52))
+                btn = StyledButton("Revisar", primary=True, size_hint_x=0.30, height=dp(54))
                 btn.bind(on_release=lambda _, x=item: self.abrir_checklist(x))
                 card.add_widget(btn)
 
             self.pendentes_box.add_widget(card)
+
+    def _key_item_lista(self, item):
+        return _chave_fluxo(
+            item.get("numero_serie"),
+            item.get("op"),
+            item.get("tipo_producao"),
+        )
+
+    def alternar_selecao(self, item):
+        if self.busy or not item.get("pode_apontar"):
+            return
+        chave = self._key_item_lista(item)
+        if chave in self.selecionados:
+            self.selecionados.remove(chave)
+        else:
+            self.selecionados.add(chave)
+        self._atualizar_controles_selecao()
+
+    def limpar_selecao(self):
+        if self.busy:
+            return
+        self.selecionados.clear()
+        self._atualizar_controles_selecao()
+
+    def _atualizar_controles_selecao(self):
+        if self.modo != "APONTAR":
+            return
+
+        quantidade = len(self.selecionados)
+        if self.lbl_selecao:
+            self.lbl_selecao.text = f"{quantidade} item(ns) selecionado(s)"
+        if self.btn_apontar_selecionados:
+            self.btn_apontar_selecionados.text = (
+                f"APONTAR SELECIONADOS ({quantidade})"
+                if quantidade
+                else "APONTAR SELECIONADOS"
+            )
+            self.btn_apontar_selecionados.disabled = quantidade == 0 or self.busy
+
+        for chave, btn in list(self._botoes_selecao.items()):
+            selecionado = chave in self.selecionados
+            btn.text = "SELECIONADO ✓" if selecionado else "SELECIONAR"
+
+    def apontar_lote_a_partir(self, item):
+        """Compatibilidade: aponta somente o item explicitamente escolhido."""
+        if self.busy:
+            return
+        self.selecionados = {self._key_item_lista(item)}
+        self._atualizar_controles_selecao()
+        self.apontar_selecionados()
+
+    def apontar_selecionados(self):
+        if self.busy:
+            return
+
+        lote = [
+            item for item in getattr(self, "itens_visiveis", [])
+            if item.get("pode_apontar") and self._key_item_lista(item) in self.selecionados
+        ]
+
+        if not lote:
+            self.set_status("Selecione pelo menos um produto OK-REVISADO para apontar.")
+            return
+
+        self.busy = True
+        self._atualizar_controles_selecao()
+        self.set_status(
+            f"Apontando exatamente {len(lote)} produto(s) selecionado(s). "
+            "Aguarde o retorno do TOTVS..."
+        )
+        threading.Thread(target=self._worker_apontar_lote, args=(lote,), daemon=True).start()
+
+    def _worker_apontar_lote(self, lote):
+        resultados = []
+        try:
+            app = App.get_running_app()
+            usuario = app.usuario or app.totvs_user
+            for idx, item in enumerate(lote or [], start=1):
+                serie = _normaliza_codigo(item.get("numero_serie"))
+                op = normalizar_op_totvs(item.get("op"))
+                sucesso, detalhe = executar_apontamento_totvs_checklist(
+                    item,
+                    usuario,
+                    origem="BOTAO_APONTAR_CHECKLIST",
+                )
+                status = "OK" if sucesso else "ERRO"
+                detalhe_limpo = formatar_detalhe_retorno_lote(detalhe, max_chars=1000)
+                resultados.append(
+                    f"{idx}) Série {serie} | OP ENVIADA {op}\n"
+                    f"Status TOTVS: {status}\n"
+                    f"{detalhe_limpo}"
+                )
+
+            mensagem = "RESULTADO DO APONTAMENTO\n\n" + "\n\n".join(resultados)
+            Clock.schedule_once(lambda dt, mensagem=mensagem: self._apontar_lote_ok(mensagem), 0)
+        except Exception as e:
+            erro_msg = str(e)
+            Clock.schedule_once(lambda dt, erro_msg=erro_msg: self._apontar_lote_erro(erro_msg), 0)
+
+    def _apontar_lote_ok(self, mensagem):
+        self.busy = False
+        self.selecionados.clear()
+        self._atualizar_controles_selecao()
+        self.set_status(mensagem)
+        # Mantém o retorno do TOTVS visível por 1 minuto antes de atualizar a fila.
+        Clock.schedule_once(lambda dt: self.refresh(), 60)
+
+    def _apontar_lote_erro(self, erro):
+        self.busy = False
+        self._atualizar_controles_selecao()
+        self.set_status(f"❌ Erro ao apontar lote: {erro}")
 
     def abrir_checklist(self, item):
         app = App.get_running_app()
@@ -2578,7 +4202,7 @@ class ChecklistScreen(BaseScreen):
         topo.add_widget(btn_voltar)
         legenda = Card(orientation="vertical", padding=dp(10), spacing=dp(4), size_hint_y=None, height=dp(72))
         outer.add_widget(legenda)
-        self.status = StatusBox(text="CONFORME = aprovado | NÃO CONF. = reprovado | N/A = não aplicável")
+        self.status = StatusBox(text="Checklist CONFORME fecha como OK-REVISADO. Depois use APONTAR na lista.")
         legenda.add_widget(self.status)
         scroll = ScrollView(do_scroll_x=False)
         outer.add_widget(scroll)
@@ -2602,7 +4226,7 @@ class ChecklistScreen(BaseScreen):
         app = App.get_running_app()
         item = app.item_atual or {}
         numero_serie = _normaliza_codigo(item.get("numero_serie"))
-        op = _normaliza_codigo(item.get("op"))
+        op = normalizar_op_totvs(item.get("op"))
         tipo = _normaliza_codigo(item.get("tipo_producao")).upper()
         self.lbl_info.text = f"Série: {numero_serie} | OP: {op or '-'} | Tipo: {tipo or '-'}"
         self.content.clear_widgets()
@@ -2669,7 +4293,7 @@ class ChecklistScreen(BaseScreen):
         botoes.add_widget(self.btn_salvar)
         botoes.add_widget(btn_cancelar)
         self.content.add_widget(botoes)
-        self.set_status("CONFORME = aprovado | NÃO CONF. = reprovado | N/A = não aplicável")
+        self.set_status("CONFORME = OK-REVISADO | NÃO CONF. = RETRABALHO | N/A = não aplicável")
 
     def _on_resposta_change(self, idx, emoji):
         self.respostas[idx] = emoji
@@ -3006,7 +4630,7 @@ class ChecklistScreen(BaseScreen):
             erro_msg = str(e)
             Clock.schedule_once(lambda dt, erro_msg=erro_msg: self._salvo_erro(erro_msg), 0)
 
-    def _salvo_ok(self, foto_path="", pdf_path=""):
+    def _salvo_ok(self, foto_path="", pdf_path="", resultado_fluxo=""):
         self.busy = False
         self.btn_salvar.disabled = False
         if foto_path:
@@ -3017,8 +4641,9 @@ class ChecklistScreen(BaseScreen):
             msg_pdf = f"PDF local: {pdf_path}"
         else:
             msg_pdf = "PDF local: não gerado."
-        self.set_status(f"Checklist salvo com sucesso.\n{msg_foto}\n{msg_pdf}")
-        Clock.schedule_once(lambda dt: self._voltar_e_atualizar(), 1.8)
+        extra = f"\n\n{resultado_fluxo}" if resultado_fluxo else ""
+        self.set_status(f"Checklist salvo com sucesso.\n{msg_foto}\n{msg_pdf}{extra}")
+        Clock.schedule_once(lambda dt: self._voltar_e_atualizar(), 1.4)
 
     def _salvo_erro(self, erro):
         self.busy = False
@@ -3043,30 +4668,32 @@ class RetrabalhoScreen(BaseScreen):
         outer = BoxLayout(orientation="vertical", padding=dp(16), spacing=dp(14))
         self.add_widget(outer)
 
-        topo = GradientCard(orientation="horizontal", size_hint_y=None, height=dp(86), padding=dp(16), spacing=dp(8))
+        topo = GradientCard(orientation="vertical", size_hint_y=None, height=dp(124), padding=dp(12), spacing=dp(8))
         outer.add_widget(topo)
-        left = BoxLayout(orientation="vertical")
-        self.lbl_title = Label(text="Retrabalho", font_size="24sp", color=TEXT_LIGHT, halign="left", valign="middle")
+        self.lbl_title = Label(text="Retrabalho", font_size="20sp", color=TEXT_LIGHT, bold=True, halign="left", valign="middle", size_hint_y=None, height=dp(30))
         self.lbl_title.bind(size=lambda inst, val: setattr(inst, "text_size", val))
-        self.lbl_user = Label(text="", font_size="13sp", color=(0.86, 0.92, 0.98, 1), halign="left", valign="middle")
+        self.lbl_user = Label(text="", font_size="12sp", color=(0.86, 0.92, 0.98, 1), halign="left", valign="middle", size_hint_y=None, height=dp(22))
         self.lbl_user.bind(size=lambda inst, val: setattr(inst, "text_size", val))
-        left.add_widget(self.lbl_title)
-        left.add_widget(self.lbl_user)
+        topo.add_widget(self.lbl_title)
+        topo.add_widget(self.lbl_user)
 
-        btn_hoje = StyledButton("Hoje", primary=False, size_hint_x=None, width=dp(92))
+        nav = BoxLayout(orientation="horizontal", spacing=dp(6), size_hint_y=None, height=dp(50))
+        btn_hoje = StyledButton("Hoje", primary=False, size_hint_x=1)
         btn_hoje.bind(on_release=lambda *_: setattr(self.manager, "current", "pendentes_hoje"))
-        btn_antigos = StyledButton("Pendentes", primary=False, size_hint_x=None, width=dp(118))
+        btn_antigos = StyledButton("Pendentes", primary=False, size_hint_x=1.15)
         btn_antigos.bind(on_release=lambda *_: setattr(self.manager, "current", "pendentes"))
-        btn_refresh = StyledButton("Atualizar", primary=False, size_hint_x=None, width=dp(110))
+        btn_apontar = StyledButton("Apontar", primary=False, size_hint_x=1.05)
+        btn_apontar.bind(on_release=lambda *_: setattr(self.manager, "current", "apontar"))
+        btn_refresh = StyledButton("Atualizar", primary=False, size_hint_x=1.05)
         btn_refresh.bind(on_release=lambda *_: self.refresh())
-        btn_sair = StyledButton("Sair", primary=False, size_hint_x=None, width=dp(90))
+        btn_sair = StyledButton("Sair", primary=False, size_hint_x=0.80)
         btn_sair.bind(on_release=lambda *_: self.logout())
-
-        topo.add_widget(left)
-        topo.add_widget(btn_hoje)
-        topo.add_widget(btn_antigos)
-        topo.add_widget(btn_refresh)
-        topo.add_widget(btn_sair)
+        nav.add_widget(btn_hoje)
+        nav.add_widget(btn_antigos)
+        nav.add_widget(btn_apontar)
+        nav.add_widget(btn_refresh)
+        nav.add_widget(btn_sair)
+        topo.add_widget(nav)
 
         info = Card(orientation="vertical", padding=dp(12), spacing=dp(6), size_hint_y=None, height=dp(78))
         outer.add_widget(info)
@@ -3180,7 +4807,7 @@ class RetrabalhoChecklistScreen(BaseScreen):
 
         legenda = Card(orientation="vertical", padding=dp(10), spacing=dp(4), size_hint_y=None, height=dp(76))
         outer.add_widget(legenda)
-        self.status = StatusBox(text="Aprove somente os itens corrigidos. CONFORME libera apontamento TOTVS.")
+        self.status = StatusBox(text="Aprove somente os itens corrigidos. Conforme libera o produto na aba APONTAR.")
         legenda.add_widget(self.status)
 
         scroll = ScrollView(do_scroll_x=False)
@@ -3203,7 +4830,7 @@ class RetrabalhoChecklistScreen(BaseScreen):
         app = App.get_running_app()
         grupo = getattr(app, "retrabalho_atual", {}) or {}
         numero_serie = _normaliza_codigo(grupo.get("numero_serie"))
-        op = _normaliza_codigo(grupo.get("op"))
+        op = normalizar_op_totvs(grupo.get("op"))
         tipo = _normaliza_codigo(grupo.get("tipo_producao")).upper()
         self.lbl_info.text = f"Série: {numero_serie} | OP: {op or '-'} | Tipo: {tipo or '-'}"
         self.content.clear_widgets()
@@ -3245,7 +4872,7 @@ class RetrabalhoChecklistScreen(BaseScreen):
         complementos = {idx: qcard.get_complemento() for idx, qcard in self.question_cards.items()}
         self.busy = True
         self.btn_salvar.disabled = True
-        self.set_status("Salvando retrabalho e avaliando liberação para apontamento TOTVS...")
+        self.set_status("Salvando retrabalho e avaliando liberação para APONTAR...")
         threading.Thread(target=self._worker_salvar, args=(grupo, dict(self.respostas), complementos, app.usuario), daemon=True).start()
 
     def _worker_salvar(self, grupo, respostas, complementos, usuario):
@@ -3267,15 +4894,7 @@ class RetrabalhoChecklistScreen(BaseScreen):
                 supabase_patch(TABELA_RETRABALHO_CHECKLIST, {"id": f"eq.{int(row.get('id'))}"}, payload)
 
             if todos_conformes:
-                item_apontamento = {
-                    "numero_serie": grupo.get("numero_serie"),
-                    "op": grupo.get("op"),
-                    "tipo_producao": grupo.get("tipo_producao"),
-                }
-                sucesso, detalhe = executar_apontamento_totvs_checklist(item_apontamento, usuario, origem="RETRABALHO_APROVADO")
-                if not sucesso:
-                    raise RuntimeError("Retrabalho aprovado, porém o apontamento TOTVS falhou. " + detalhe)
-                mensagem = "Retrabalho APROVADO. Apontamento TOTVS executado.\n" + detalhe
+                mensagem = "Retrabalho APROVADO. Produto liberado na aba APONTAR."
             else:
                 mensagem = "Retrabalho salvo, mas ainda existe item NÃO CONFORME. Produto continua bloqueado."
             Clock.schedule_once(lambda dt, mensagem=mensagem: self._salvo_ok(mensagem), 0)
@@ -3334,6 +4953,7 @@ class ChecklistRevisaoApp(App):
         self.sm.add_widget(LoginScreen(name="login"))
         self.sm.add_widget(PendentesScreen(name="pendentes_hoje", modo="HOJE"))
         self.sm.add_widget(PendentesScreen(name="pendentes", modo="ANTIGOS"))
+        self.sm.add_widget(PendentesScreen(name="apontar", modo="APONTAR"))
         self.sm.add_widget(RetrabalhoScreen(name="retrabalho"))
         self.sm.add_widget(ChecklistScreen(name="checklist"))
         self.sm.add_widget(RetrabalhoChecklistScreen(name="retrabalho_checklist"))
