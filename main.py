@@ -2238,6 +2238,7 @@ ITEM_KEYS_MANGA_PNM = {
     9: "PINTURA_EIXO", 10: "SOLDA", 11: "CAIXAS", 12: "PORCAS",
     13: "FALTA_SUSPENSOR", 14: "FALTA_SPT_BOLSA", 15: "FALTA_MAO_FRANCESA",
     16: "ENTRE_CENTRO_BRACOS", 17: "GRAU_DIVERGENTE", 18: "MEDIDA_BSAP",
+    19: "PRESILHA_ABS", 20: "PLACA_CAIXA",
 }
 ITEM_MANGA_ENTRE_CENTRO_BRACOS_IDX = 16
 ITEM_MANGA_BSAP_IDX = 18
@@ -2332,6 +2333,8 @@ def perguntas_por_tipo(tipo_producao):
         perguntas.append("A medida do entre centro dos braços estão conforme especificado na etiqueta? Informe:")
         perguntas.append("Grau do Manga conforme etiqueta do produto? Escreva qual o Grau:")
         perguntas.append("Qual medida do BSAP encontrada?")
+        perguntas.append("A presilha do ABS está devidamente fixada?")
+        perguntas.append("A placa da caixa está devidamente fixada e compatível com mês, ano e tipo da caixa?")
     return perguntas
 
 
