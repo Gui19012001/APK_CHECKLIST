@@ -104,6 +104,13 @@ def load_simple_env(path):
 
 BASE_DIR = Path(__file__).resolve().parent
 load_simple_env(BASE_DIR / "teste.env")
+from descoberta import descobrir
+INTEGRACAO_API_KEY = os.getenv("INTEGRACAO_API_KEY", "").strip()
+
+
+def produto_invertido(codigo):
+    return str(codigo or "").strip().upper().endswith(("PA1", "TAF", "X71", "A1"))
+
 SUPABASE_URL = os.getenv("SUPABASE_URL", "").strip().rstrip("/")
 SUPABASE_KEY = os.getenv("SUPABASE_KEY", os.getenv("SUPABASE_ANON_KEY", "")).strip()
 
@@ -4203,6 +4210,22 @@ class ChecklistScreen(BaseScreen):
         btn_voltar.bind(on_release=lambda *_: self.voltar())
         topo.add_widget(left)
         topo.add_widget(btn_voltar)
+        self._consulta_geracao = 0
+        self._piscar_evento = None
+        self._retry_produto = None
+        produto_card = Card(orientation="vertical", padding=dp(10), spacing=dp(3), size_hint_y=None)
+        produto_card.bind(minimum_height=produto_card.setter("height"))
+        self.lbl_produto = Label(text="", color=TEXT_DARK, bold=True, font_size="16sp", size_hint_y=None, height=dp(26), halign="left", valign="middle")
+        self.lbl_produto.bind(width=lambda w, v: setattr(w, "text_size", (v, None)))
+        self.lbl_produto.bind(texture_size=lambda w, v: setattr(w, "height", max(dp(26), v[1] + dp(4))))
+        self.lbl_descricao = Label(text="", color=TEXT_DARK, font_size="14sp", size_hint_y=None, height=dp(30), halign="left", valign="middle")
+        self.lbl_descricao.bind(width=lambda w, v: setattr(w, "text_size", (v, None)))
+        self.lbl_descricao.bind(texture_size=lambda w, v: setattr(w, "height", max(dp(30), v[1] + dp(4))))
+        self.lbl_invertido = Label(text="", color=ERROR, bold=True, font_size="30sp", size_hint_y=None, height=0, opacity=0)
+        produto_card.add_widget(self.lbl_produto)
+        produto_card.add_widget(self.lbl_descricao)
+        produto_card.add_widget(self.lbl_invertido)
+        outer.add_widget(produto_card)
         legenda = Card(orientation="vertical", padding=dp(10), spacing=dp(4), size_hint_y=None, height=dp(72))
         outer.add_widget(legenda)
         self.status = StatusBox(text="Checklist CONFORME fecha como OK-REVISADO. Depois use APONTAR na lista.")
@@ -4216,6 +4239,79 @@ class ChecklistScreen(BaseScreen):
     def on_pre_enter(self, *args):
         Window.softinput_mode = "below_target"
         self.montar_checklist()
+        item = App.get_running_app().item_atual or {}
+        self._consultar_produto(normalizar_op_totvs(item.get("op")))
+
+    def on_pre_leave(self, *args):
+        self._consulta_geracao += 1
+        if self._retry_produto is not None:
+            self._retry_produto.cancel()
+            self._retry_produto = None
+        self._parar_alerta_produto()
+
+    def _parar_alerta_produto(self):
+        if self._piscar_evento is not None:
+            self._piscar_evento.cancel()
+            self._piscar_evento = None
+        self.lbl_invertido.text = ""
+        self.lbl_invertido.opacity = 0
+        self.lbl_invertido.height = 0
+
+    def _piscar_produto(self, dt):
+        self.lbl_invertido.opacity = 0.35 if self.lbl_invertido.opacity > 0.5 else 1
+
+    def _consultar_produto(self, op):
+        self._consulta_geracao += 1
+        geracao = self._consulta_geracao
+        self._parar_alerta_produto()
+        self.lbl_produto.text = "Produto: consultando TOTVS..."
+        self.lbl_descricao.text = "Condição INVERTIDO ainda não verificada."
+
+        def worker():
+            dados, erro = None, None
+            try:
+                if not INTEGRACAO_API_KEY:
+                    raise ValueError("Chave de integração não configurada.")
+                if not re.fullmatch(r"[A-Za-z0-9]{11}", op):
+                    raise ValueError("OP inválida para consulta.")
+                url = descobrir(INTEGRACAO_API_KEY)
+                if not url:
+                    raise ValueError("Servidor não localizado na rede.")
+                with requests.get(url + "/api/op/" + op,
+                                  headers={"X-API-Key": INTEGRACAO_API_KEY},
+                                  timeout=(5, 70), allow_redirects=False) as resp:
+                    if resp.status_code != 200:
+                        raise ValueError("Consulta indisponível (HTTP %s)." % resp.status_code)
+                    dados = resp.json()
+                if not isinstance(dados, dict) or str(dados.get("op", "")).strip().upper() != op.upper():
+                    raise ValueError("Resposta incompatível com a OP.")
+                if not str(dados.get("codigo_produto") or "").strip() or not str(dados.get("descricao") or "").strip():
+                    raise ValueError("Cadastro do produto incompleto.")
+            except ValueError as exc:
+                erro = str(exc) if not isinstance(exc, requests.exceptions.JSONDecodeError) else "Resposta inválida do servidor."
+            except Exception:
+                erro = "Servidor de integração indisponível."
+            Clock.schedule_once(lambda dt: self._exibir_produto(geracao, dados, erro, op), 0)
+
+        threading.Thread(target=worker, daemon=True).start()
+
+    def _exibir_produto(self, geracao, dados, erro, op):
+        if geracao != self._consulta_geracao:
+            return
+        if erro:
+            self.lbl_produto.text = "Produto: NÃO IDENTIFICADO"
+            self.lbl_descricao.text = erro + " Condição INVERTIDO não verificada."
+            if INTEGRACAO_API_KEY and re.fullmatch(r"[A-Za-z0-9]{11}", op):
+                self._retry_produto = Clock.schedule_once(lambda dt: self._consultar_produto(op) if geracao == self._consulta_geracao else None, 15)
+            return
+        codigo = str(dados["codigo_produto"]).strip()
+        self.lbl_produto.text = "Produto: " + codigo
+        self.lbl_descricao.text = str(dados["descricao"]).strip()
+        if produto_invertido(codigo):
+            self.lbl_invertido.text = "INVERTIDO"
+            self.lbl_invertido.height = dp(46)
+            self.lbl_invertido.opacity = 1
+            self._piscar_evento = Clock.schedule_interval(self._piscar_produto, 0.65)
 
     def set_status(self, texto):
         self.status.text = texto
