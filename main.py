@@ -4353,7 +4353,10 @@ class ChecklistScreen(BaseScreen):
             c = componentes[0]
             codigo = str(c.get("codigo", ""))
             descricao = str(c.get("descricao", ""))
-            btn.text = "Estrutura: " + codigo + "  |  Ver"
+            resumo = " ".join(descricao.split())
+            if len(resumo) > 48:
+                resumo = resumo[:45].rstrip() + "..."
+            btn.text = codigo + " | " + resumo
             valor = codigo + " - " + descricao
             if idx == 12:
                 import unicodedata
@@ -4434,6 +4437,10 @@ class ChecklistScreen(BaseScreen):
             if is_mola(tipo) and idx in (4, 5, 12):
                 qcard.referencia_btn = StyledButton("Estrutura: aguardando integração", primary=False, size_hint_y=None, height=dp(36))
                 qcard.referencia_btn.disabled = True
+                qcard.referencia_btn.font_size = "13sp"
+                qcard.referencia_btn.shorten = True
+                qcard.referencia_btn.shorten_from = "right"
+                qcard.referencia_btn.bind(size=lambda w, v: setattr(w, "text_size", (max(1, v[0] - dp(16)), v[1])))
                 qcard.add_widget(qcard.referencia_btn, index=2)
                 qcard.height += dp(44)
             self.content.add_widget(qcard)
