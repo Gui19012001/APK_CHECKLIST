@@ -104,8 +104,6 @@ def load_simple_env(path):
 
 BASE_DIR = Path(__file__).resolve().parent
 load_simple_env(BASE_DIR / "teste.env")
-from descoberta import descobrir
-INTEGRACAO_API_KEY = os.getenv("INTEGRACAO_API_KEY", "").strip()
 
 
 def produto_invertido(codigo):
@@ -4220,10 +4218,17 @@ class ChecklistScreen(BaseScreen):
         self.lbl_produto.bind(texture_size=lambda w, v: setattr(w, "height", max(dp(26), v[1] + dp(4))))
         self.lbl_descricao = Label(text="", color=TEXT_DARK, font_size="14sp", size_hint_y=None, height=dp(30), halign="left", valign="middle")
         self.lbl_descricao.bind(width=lambda w, v: setattr(w, "text_size", (v, None)))
-        self.lbl_descricao.bind(texture_size=lambda w, v: setattr(w, "height", max(dp(30), v[1] + dp(4))))
+        self.lbl_descricao.shorten = True
+        self.lbl_descricao.shorten_from = "right"
+        self.lbl_descricao.height = dp(42)
+        self.lbl_descricao.bind(size=lambda w, v: setattr(w, "text_size", v))
+        self._descricao_produto_completa = ""
+        btn_detalhes = StyledButton("Ver descrição completa", primary=False, size_hint_y=None, height=dp(32))
+        btn_detalhes.bind(on_release=lambda *_: self._popup_referencia("Descrição do produto", self._descricao_produto_completa or "Não identificada."))
         self.lbl_invertido = Label(text="", color=ERROR, bold=True, font_size="30sp", size_hint_y=None, height=0, opacity=0)
         produto_card.add_widget(self.lbl_produto)
         produto_card.add_widget(self.lbl_descricao)
+        produto_card.add_widget(btn_detalhes)
         produto_card.add_widget(self.lbl_invertido)
         outer.add_widget(produto_card)
         legenda = Card(orientation="vertical", padding=dp(10), spacing=dp(4), size_hint_y=None, height=dp(72))
@@ -4260,37 +4265,52 @@ class ChecklistScreen(BaseScreen):
     def _piscar_produto(self, dt):
         self.lbl_invertido.opacity = 0.35 if self.lbl_invertido.opacity > 0.5 else 1
 
+    def _popup_referencia(self, titulo, texto, usar=None):
+        box = BoxLayout(orientation="vertical", padding=dp(12), spacing=dp(10))
+        sc = ScrollView(do_scroll_x=False)
+        lbl = Label(text=texto, color=TEXT_LIGHT, halign="left", valign="top", size_hint_y=None)
+        lbl.bind(width=lambda w, v: setattr(w, "text_size", (v, None)))
+        lbl.bind(texture_size=lambda w, v: setattr(w, "height", max(dp(50), v[1] + dp(12))))
+        sc.add_widget(lbl)
+        box.add_widget(sc)
+        popup = Popup(title=titulo, content=box, size_hint=(0.92, 0.76))
+        if usar:
+            btn = StyledButton("Usar referência no complemento", size_hint_y=None, height=dp(48))
+            btn.bind(on_release=lambda *_: (usar(), popup.dismiss()))
+            box.add_widget(btn)
+        fechar = StyledButton("Fechar", primary=False, size_hint_y=None, height=dp(44))
+        fechar.bind(on_release=lambda *_: popup.dismiss())
+        box.add_widget(fechar)
+        popup.open()
+
     def _consultar_produto(self, op):
         self._consulta_geracao += 1
         geracao = self._consulta_geracao
         self._parar_alerta_produto()
-        self.lbl_produto.text = "Produto: consultando TOTVS..."
+        self._descricao_produto_completa = ""
+        self.lbl_produto.text = "Produto: aguardando integração..."
         self.lbl_descricao.text = "Condição INVERTIDO ainda não verificada."
+        item = dict(App.get_running_app().item_atual or {})
+        tipo = _normaliza_codigo(item.get("tipo_producao")).upper()
+        tabela = get_apontamentos_table(tipo_producao=tipo)
+        apontamento_id = item.get("id")
+        serie = _normaliza_codigo(item.get("numero_serie"))
 
         def worker():
             dados, erro = None, None
             try:
-                if not INTEGRACAO_API_KEY:
-                    raise ValueError("Chave de integração não configurada.")
-                if not re.fullmatch(r"[A-Za-z0-9]{11}", op):
-                    raise ValueError("OP inválida para consulta.")
-                url = descobrir(INTEGRACAO_API_KEY)
-                if not url:
-                    raise ValueError("Servidor não localizado na rede.")
-                with requests.get(url + "/api/op/" + op,
-                                  headers={"X-API-Key": INTEGRACAO_API_KEY},
-                                  timeout=(5, 70), allow_redirects=False) as resp:
-                    if resp.status_code != 200:
-                        raise ValueError("Consulta indisponível (HTTP %s)." % resp.status_code)
-                    dados = resp.json()
-                if not isinstance(dados, dict) or str(dados.get("op", "")).strip().upper() != op.upper():
-                    raise ValueError("Resposta incompatível com a OP.")
-                if not str(dados.get("codigo_produto") or "").strip() or not str(dados.get("descricao") or "").strip():
-                    raise ValueError("Cadastro do produto incompleto.")
-            except ValueError as exc:
-                erro = str(exc) if not isinstance(exc, requests.exceptions.JSONDecodeError) else "Resposta inválida do servidor."
+                if apontamento_id is None or not tabela or not op or not serie:
+                    raise ValueError("Identificação do apontamento incompleta.")
+                rows = supabase_get(tabela, {"select": "id,numero_serie,op,dados_integracao", "id": f"eq.{apontamento_id}", "limit": "2"})
+                if len(rows) != 1 or normalizar_op_totvs(rows[0].get("op")).upper() != op.upper() or _normaliza_codigo(rows[0].get("numero_serie")) != serie:
+                    raise ValueError("Apontamento alterado ou não localizado.")
+                dados = rows[0].get("dados_integracao")
+                if not isinstance(dados, dict) or dados.get("status") != "sincronizado":
+                    erro = "Aguardando sincronização da estrutura." if tipo == "MOLA" else "Aguardando sincronização do produto."
+                elif str(dados.get("op", "")).strip().upper() != op.upper() or not str(dados.get("codigo_produto") or "").strip() or not str(dados.get("descricao") or "").strip():
+                    erro = "Dados de integração incompletos."
             except Exception:
-                erro = "Servidor de integração indisponível."
+                erro = "Consulta da integração no Supabase indisponível."
             Clock.schedule_once(lambda dt: self._exibir_produto(geracao, dados, erro, op), 0)
 
         threading.Thread(target=worker, daemon=True).start()
@@ -4300,18 +4320,61 @@ class ChecklistScreen(BaseScreen):
             return
         if erro:
             self.lbl_produto.text = "Produto: NÃO IDENTIFICADO"
-            self.lbl_descricao.text = erro + " Condição INVERTIDO não verificada."
-            if INTEGRACAO_API_KEY and re.fullmatch(r"[A-Za-z0-9]{11}", op):
-                self._retry_produto = Clock.schedule_once(lambda dt: self._consultar_produto(op) if geracao == self._consulta_geracao else None, 15)
+            self.lbl_descricao.text = erro + " INVERTIDO não verificado."
+            self._retry_produto = Clock.schedule_once(lambda dt: self._consultar_produto(op) if geracao == self._consulta_geracao else None, 5)
             return
         codigo = str(dados["codigo_produto"]).strip()
         self.lbl_produto.text = "Produto: " + codigo
-        self.lbl_descricao.text = str(dados["descricao"]).strip()
+        self._descricao_produto_completa = str(dados["descricao"]).strip()
+        self.lbl_descricao.text = self._descricao_produto_completa
         if produto_invertido(codigo):
             self.lbl_invertido.text = "INVERTIDO"
             self.lbl_invertido.height = dp(46)
             self.lbl_invertido.opacity = 1
             self._piscar_evento = Clock.schedule_interval(self._piscar_produto, 0.65)
+        item = App.get_running_app().item_atual or {}
+        if is_mola(item.get("tipo_producao")):
+            componentes = dados.get("componentes") or {}
+            for idx, prefixo in ((4, "GRP"), (5, "FMO"), (12, "KCC")):
+                self._mostrar_componente(idx, prefixo, componentes.get(prefixo) or [])
+
+    def _mostrar_componente(self, idx, prefixo, componentes):
+        qcard = self.question_cards.get(idx)
+        if not qcard or not hasattr(qcard, "referencia_btn"):
+            return
+        btn = qcard.referencia_btn
+        if not componentes:
+            btn.text = "Estrutura: " + prefixo + " não encontrado"
+            btn.disabled = True
+            return
+        texto = "\n\n".join(str(c.get("codigo", "")) + "\n" + str(c.get("descricao", "")) + "\nNível: " + str(c.get("nivel", "-")) for c in componentes)
+        usar = None
+        if len(componentes) == 1:
+            c = componentes[0]
+            codigo = str(c.get("codigo", ""))
+            descricao = str(c.get("descricao", ""))
+            btn.text = "Estrutura: " + codigo + "  |  Ver"
+            valor = codigo + " - " + descricao
+            if idx == 12:
+                import unicodedata
+                d = unicodedata.normalize("NFKD", descricao.upper())
+                d = "".join(ch for ch in d if not unicodedata.combining(ch))
+                spring = bool(re.search(r"\bSPRINGS?\b", d))
+                cuica = bool(re.search(r"\bCUICAS?\b", d))
+                manual = bool(re.search(r"\bMANUAL\b", d))
+                valor = ("Spring" if spring else "Cuíca") + (" Manual" if manual else "") if spring != cuica else ""
+                if not valor:
+                    texto += "\n\nSistema não identificado com segurança. Selecione a opção manualmente."
+            if valor:
+                def aplicar():
+                    if qcard.complement_widget is not None:
+                        qcard.complement_widget.text = valor
+                usar = aplicar
+        else:
+            btn.text = "Estrutura: " + str(len(componentes)) + " componentes " + prefixo + "  |  Ver"
+            texto += "\n\nMais de um componente encontrado. Confira a estrutura e informe o complemento manualmente."
+        btn.disabled = False
+        btn.bind(on_release=lambda *_: self._popup_referencia("Referência TOTVS - " + prefixo, texto, usar))
 
     def set_status(self, texto):
         self.status.text = texto
@@ -4368,6 +4431,11 @@ class ChecklistScreen(BaseScreen):
         for idx, pergunta in enumerate(perguntas, start=1):
             qcard = QuestionCard(idx, pergunta, on_change=self._on_resposta_change, tipo_producao=tipo)
             self.question_cards[idx] = qcard
+            if is_mola(tipo) and idx in (4, 5, 12):
+                qcard.referencia_btn = StyledButton("Estrutura: aguardando integração", primary=False, size_hint_y=None, height=dp(36))
+                qcard.referencia_btn.disabled = True
+                qcard.add_widget(qcard.referencia_btn, index=2)
+                qcard.height += dp(44)
             self.content.add_widget(qcard)
 
         self.foto_local_path = ""
