@@ -7,7 +7,7 @@ source.dir = .
 source.include_exts = py,kv,png,jpg,jpeg,json,txt,env,pdf
 source.exclude_dirs = .git,.github,__pycache__,bin,.buildozer,venv,.venv
 
-version = 0.1.1
+version = 0.1.2
 
 requirements = python3==3.11.5,hostpython3==3.11.5,kivy,requests==2.32.3,charset-normalizer==3.3.2,tzdata,pillow,plyer,urllib3,chardet,idna,certifi
 
