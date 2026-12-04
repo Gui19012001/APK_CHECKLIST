@@ -36,7 +36,6 @@ jobs:
           cat > teste.env <<EOF
           SUPABASE_URL=${{ secrets.SUPABASE_URL }}
           SUPABASE_KEY=${{ secrets.SUPABASE_KEY }}
-          INTEGRACAO_API_KEY=${{ secrets.INTEGRACAO_API_KEY }}
           EOF
 
       - name: Install Buildozer
