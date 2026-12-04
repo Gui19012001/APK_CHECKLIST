@@ -4230,6 +4230,7 @@ class ChecklistScreen(BaseScreen):
         produto_card.add_widget(self.lbl_descricao)
         produto_card.add_widget(btn_detalhes)
         produto_card.add_widget(self.lbl_invertido)
+        self.produto_card = produto_card
         outer.add_widget(produto_card)
         legenda = Card(orientation="vertical", padding=dp(10), spacing=dp(4), size_hint_y=None, height=dp(72))
         outer.add_widget(legenda)
@@ -4245,7 +4246,15 @@ class ChecklistScreen(BaseScreen):
         Window.softinput_mode = "below_target"
         self.montar_checklist()
         item = App.get_running_app().item_atual or {}
-        self._consultar_produto(normalizar_op_totvs(item.get("op")))
+        mola = is_mola(item.get("tipo_producao"))
+        self.produto_card.opacity = 1 if mola else 0
+        if mola:
+            if self.produto_card.parent is None:
+                outer = self.children[0]
+                outer.add_widget(self.produto_card, index=len(outer.children)-1)
+            self._consultar_produto(normalizar_op_totvs(item.get("op")))
+        elif self.produto_card.parent is not None:
+            self.produto_card.parent.remove_widget(self.produto_card)
 
     def on_pre_leave(self, *args):
         self._consulta_geracao += 1
@@ -4292,7 +4301,9 @@ class ChecklistScreen(BaseScreen):
         self.lbl_descricao.text = "Condição INVERTIDO ainda não verificada."
         item = dict(App.get_running_app().item_atual or {})
         tipo = _normaliza_codigo(item.get("tipo_producao")).upper()
-        tabela = get_apontamentos_table(tipo_producao=tipo)
+        if not is_mola(tipo):
+            return
+        tabela = "apontamentos_mola"
         apontamento_id = item.get("id")
         serie = _normaliza_codigo(item.get("numero_serie"))
 
