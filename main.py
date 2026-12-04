@@ -4305,7 +4305,7 @@ class ChecklistScreen(BaseScreen):
                 if len(rows) != 1 or normalizar_op_totvs(rows[0].get("op")).upper() != op.upper() or _normaliza_codigo(rows[0].get("numero_serie")) != serie:
                     raise ValueError("Apontamento alterado ou não localizado.")
                 dados = rows[0].get("dados_integracao")
-                if not isinstance(dados, dict) or dados.get("status") != "sincronizado":
+                if not isinstance(dados, dict) or dados.get("status") not in ("sincronizado", "parcial"):
                     erro = "Aguardando sincronização da estrutura." if tipo == "MOLA" else "Aguardando sincronização do produto."
                 elif str(dados.get("op", "")).strip().upper() != op.upper() or not str(dados.get("codigo_produto") or "").strip() or not str(dados.get("descricao") or "").strip():
                     erro = "Dados de integração incompletos."
@@ -4334,6 +4334,14 @@ class ChecklistScreen(BaseScreen):
             self._piscar_evento = Clock.schedule_interval(self._piscar_produto, 0.65)
         item = App.get_running_app().item_atual or {}
         if is_mola(item.get("tipo_producao")):
+            if dados.get("estrutura_status") != "sincronizado":
+                for idx in (4, 5, 12):
+                    card = self.question_cards.get(idx)
+                    if card and hasattr(card, "referencia_btn"):
+                        card.referencia_btn.text = "Estrutura: aguardando sincronização"
+                        card.referencia_btn.disabled = True
+                self._retry_produto = Clock.schedule_once(lambda dt: self._consultar_produto(op) if geracao == self._consulta_geracao else None, 15)
+                return
             componentes = dados.get("componentes") or {}
             for idx, prefixo in ((4, "GRP"), (5, "FMO"), (12, "KCC")):
                 self._mostrar_componente(idx, prefixo, componentes.get(prefixo) or [])
