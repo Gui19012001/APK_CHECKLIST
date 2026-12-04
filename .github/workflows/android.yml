@@ -2,6 +2,15 @@ name: Build Android APK
 
 on:
   workflow_dispatch:
+  push:
+    branches:
+      - main
+    paths-ignore:
+      - '**/*.md'
+
+concurrency:
+  group: apk-checklist-${{ github.ref }}
+  cancel-in-progress: true
 
 jobs:
   build-android:
