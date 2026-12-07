@@ -3624,6 +3624,8 @@ class LoginScreen(BaseScreen):
         app.usuario = user
         app.totvs_user = user
         app.totvs_pass = password
+        app._biblioteca_token = ""
+        app._biblioteca_usuario = ""
         app.linha = linha
         app.pasta_padrao = normalizar_texto(self.pasta_padrao.text)
 
@@ -4401,7 +4403,7 @@ class ChecklistScreen(BaseScreen):
             self._popup_referencia("Desenho", "Código fora das famílias disponíveis.")
             return
         box = BoxLayout(orientation="vertical", padding=dp(10), spacing=dp(8))
-        msg = Label(text="Autenticação da biblioteca técnica", size_hint_y=None, height=dp(55), halign="center", valign="middle")
+        msg = Label(text="Consultando biblioteca técnica", size_hint_y=None, height=dp(55), halign="center", valign="middle")
         msg.bind(size=lambda w, v: setattr(w, "text_size", v))
         box.add_widget(msg)
         area = BoxLayout(orientation="vertical", spacing=dp(8))
@@ -4425,47 +4427,49 @@ class ChecklistScreen(BaseScreen):
                 limpar()
         popup.bind(on_dismiss=saiu)
 
-        def mostrar_login(aviso="Entre com sua conta autorizada da biblioteca."):
-            if state["closed"]:
+        def autenticar_biblioteca():
+            if state["closed"] or state["busy"]:
                 return
+            usuario = str(getattr(app, "totvs_user", "") or "").strip().lower()
+            senha = str(getattr(app, "totvs_pass", "") or "")
             area.clear_widgets()
-            msg.text = aviso
-            email = TextInput(hint_text="E-mail da biblioteca", multiline=False, size_hint_y=None, height=dp(48))
-            senha = TextInput(hint_text="Senha", password=True, multiline=False, size_hint_y=None, height=dp(48))
-            area.add_widget(email)
-            area.add_widget(senha)
-            entrar = StyledButton("Entrar e consultar")
-            area.add_widget(entrar)
-            area.add_widget(Label())
-            def autenticar(*_):
-                if state["busy"] or not email.text.strip() or not senha.text:
-                    return
-                e, p = email.text.strip(), senha.text
-                senha.text = ""
-                state["busy"] = True
-                entrar.disabled = True
-                msg.text = "Autenticando..."
-                def worker():
-                    token = None
-                    try:
-                        with requests.post(SUPABASE_URL + "/auth/v1/token", params={"grant_type":"password"}, headers={"apikey":SUPABASE_KEY}, json={"email":e,"password":p}, timeout=20, allow_redirects=False) as resp:
-                            if resp.status_code == 200:
-                                token = resp.json().get("access_token")
-                    except Exception:
-                        pass
-                    def terminou(dt):
-                        state["busy"] = False
-                        if state["closed"]:
-                            limpar()
-                            return
-                        if not token:
-                            mostrar_login("Não foi possível autenticar. Confira a conta e a conexão.")
-                            return
-                        app._biblioteca_token = token
-                        baixar(token)
-                    Clock.schedule_once(terminou, 0)
-                threading.Thread(target=worker, daemon=True).start()
-            entrar.bind(on_release=autenticar)
+            if not re.fullmatch(r"[a-z0-9]+(?:[._-][a-z0-9]+)*", usuario) or not senha:
+                msg.text = "Sessão inválida. Entre novamente na tela inicial."
+                return
+            email = usuario + "@iberoequipamentos.com.br"
+            msg.text = "Verificando autorização da biblioteca..."
+            state["busy"] = True
+            def worker():
+                token = None
+                aviso = "Não foi possível conectar à biblioteca."
+                try:
+                    with requests.post(SUPABASE_URL + "/auth/v1/token",
+                                       params={"grant_type": "password"},
+                                       headers={"apikey": SUPABASE_KEY},
+                                       json={"email": email, "password": senha},
+                                       timeout=20, allow_redirects=False) as resp:
+                        if resp.status_code == 200:
+                            token = resp.json().get("access_token")
+                        elif resp.status_code in (400, 401, 403):
+                            aviso = "Acesso à biblioteca não autorizado. Verifique o cadastro e a senha com o responsável."
+                except Exception:
+                    pass
+                def terminou(dt):
+                    state["busy"] = False
+                    if state["closed"]:
+                        limpar()
+                        return
+                    if str(getattr(app, "totvs_user", "") or "").strip().lower() != usuario or not getattr(app, "totvs_pass", ""):
+                        popup.dismiss()
+                        return
+                    if not token:
+                        msg.text = aviso
+                        return
+                    app._biblioteca_token = token
+                    app._biblioteca_usuario = usuario
+                    baixar(token)
+                Clock.schedule_once(terminou, 0)
+            threading.Thread(target=worker, daemon=True).start()
 
         def baixar(token):
             if state["closed"] or state["busy"]:
@@ -4530,7 +4534,12 @@ class ChecklistScreen(BaseScreen):
                         limpar()
                         if erro == "auth":
                             app._biblioteca_token = ""
-                            mostrar_login("Sessão expirada ou acesso não autorizado.")
+                            if not state.get("reauth"):
+                                state["reauth"] = True
+                                autenticar_biblioteca()
+                            else:
+                                area.clear_widgets()
+                                msg.text = "Acesso ao desenho não autorizado."
                         else:
                             area.clear_widgets()
                             msg.text = erro
@@ -4641,10 +4650,11 @@ class ChecklistScreen(BaseScreen):
 
         popup.open()
         token = getattr(app, "_biblioteca_token", "")
-        if token:
+        usuario = str(getattr(app, "totvs_user", "") or "").strip().lower()
+        if token and getattr(app, "_biblioteca_usuario", "") == usuario and getattr(app, "totvs_pass", ""):
             baixar(token)
         else:
-            mostrar_login()
+            autenticar_biblioteca()
 
     def _mostrar_componente(self, idx, prefixo, componentes):
         card = self.question_cards.get(idx)
