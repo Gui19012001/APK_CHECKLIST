@@ -4606,7 +4606,8 @@ class ChecklistScreen(BaseScreen):
                         etapa = "Criar bitmap"
                         escala = min(1800.0 / max(page.getWidth(), page.getHeight()), 4.0)
                         bitmap = Bitmap.createBitmap(max(1,int(page.getWidth()*escala)), max(1,int(page.getHeight()*escala)), Config.ARGB_8888)
-                        bitmap.eraseColor(-1)
+                        # Avoid eraseColor(int/long) overload ambiguity in PyJNIus.
+                        # Composite transparent pixels onto white after rendering.
                         etapa = "Renderizar página"
                         Matrix = autoclass("android.graphics.Matrix")
                         Rect = autoclass("android.graphics.Rect")
@@ -4620,7 +4621,15 @@ class ChecklistScreen(BaseScreen):
                             raise RuntimeError()
                         output.close()
                         output = None
-                        raw = Path(png).read_bytes()
+                        etapa = "Compor fundo branco"
+                        from PIL import Image as PILImage
+                        with PILImage.open(png) as rendered:
+                            rgba = rendered.convert("RGBA")
+                            fundo = PILImage.new("RGB", rgba.size, "white")
+                            fundo.paste(rgba, mask=rgba.getchannel("A"))
+                            with BytesIO() as buffer:
+                                fundo.save(buffer, format="PNG")
+                                raw = buffer.getvalue()
                     except Exception as exc:
                         raw = None
                         erro_render = etapa + ": " + str(exc)
