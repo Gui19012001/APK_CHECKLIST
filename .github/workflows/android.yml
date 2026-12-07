@@ -52,6 +52,25 @@ jobs:
           python -m pip install --upgrade pip wheel
           python -m pip install setuptools cython==0.29.34 buildozer
 
+      - name: Prepare stable Android SDK
+        run: |
+          SDK_DIR="$HOME/.buildozer/android/platform/android-sdk"
+          SDK_MANAGER="$(command -v sdkmanager || true)"
+          if [ -z "$SDK_MANAGER" ]; then
+            SDK_MANAGER="$ANDROID_HOME/cmdline-tools/latest/bin/sdkmanager"
+          fi
+          test -x "$SDK_MANAGER"
+          mkdir -p "$SDK_DIR"
+          yes | "$SDK_MANAGER" --sdk_root="$SDK_DIR" --licenses >/dev/null || true
+          "$SDK_MANAGER" --sdk_root="$SDK_DIR" "platform-tools" "platforms;android-34" "build-tools;34.0.0"
+          test -x "$SDK_DIR/build-tools/34.0.0/aidl"
+          # Compatibility with Buildozer versions using the legacy tools path.
+          CLI_DIR="$(dirname "$(dirname "$(readlink -f "$SDK_MANAGER")")")"
+          mkdir -p "$SDK_DIR/cmdline-tools"
+          cp -a "$CLI_DIR" "$SDK_DIR/cmdline-tools/latest"
+          ln -s "$SDK_DIR/cmdline-tools/latest" "$SDK_DIR/tools"
+          sed -i '/^android.accept_sdk_license =/a android.skip_update = True' buildozer.spec
+
       - name: Build APK
         run: |
           buildozer android debug
