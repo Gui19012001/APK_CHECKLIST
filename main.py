@@ -3847,6 +3847,7 @@ class PendentesScreen(BaseScreen):
         app.usuario = ""
         app.totvs_user = ""
         app.totvs_pass = ""
+        app._biblioteca_token = ""
         self.manager.current = "login"
 
     def set_status(self, texto):
@@ -4249,6 +4250,12 @@ class ChecklistScreen(BaseScreen):
         produto_card.add_widget(self.lbl_produto)
         produto_card.add_widget(self.lbl_descricao)
         produto_card.add_widget(self.lbl_invertido)
+        self.btn_desenho = StyledButton("CONSULTAR DESENHO", size_hint_y=None, height=dp(44))
+        self.btn_desenho.disabled = True
+        self.btn_desenho.bind(on_release=lambda *_: self._abrir_desenho())
+        produto_card.add_widget(self.btn_desenho)
+        self._codigo_desenho = ""
+        self._popup_desenho = None
         self.produto_card = produto_card
         legenda = Card(orientation="vertical", padding=dp(10), spacing=dp(4), size_hint_y=None, height=dp(72))
         outer.add_widget(legenda)
@@ -4269,6 +4276,8 @@ class ChecklistScreen(BaseScreen):
             self._consultar_produto(normalizar_op_totvs(item.get("op")))
 
     def on_pre_leave(self, *args):
+        if self._popup_desenho is not None:
+            self._popup_desenho.dismiss()
         self._consulta_geracao += 1
         if self._retry_produto is not None:
             self._retry_produto.cancel()
@@ -4309,6 +4318,8 @@ class ChecklistScreen(BaseScreen):
         geracao = self._consulta_geracao
         self._parar_alerta_produto()
         self._descricao_produto_completa = ""
+        self._codigo_desenho = ""
+        self.btn_desenho.disabled = True
         self.lbl_produto.text = "Produto: aguardando integração..."
         self.lbl_descricao.text = "Condição INVERTIDO ainda não verificada."
         item = dict(App.get_running_app().item_atual or {})
@@ -4348,6 +4359,8 @@ class ChecklistScreen(BaseScreen):
             return
         codigo = str(dados["codigo_produto"]).strip()
         self.lbl_produto.text = "Produto: " + codigo
+        self._codigo_desenho = codigo
+        self.btn_desenho.disabled = False
         self._descricao_produto_completa = str(dados["descricao"]).strip()
         self.lbl_descricao.text = self._descricao_produto_completa
         if produto_invertido(codigo):
@@ -4368,6 +4381,270 @@ class ChecklistScreen(BaseScreen):
             componentes = dados.get("componentes") or {}
             for idx, prefixo in ((4, "GRP"), (5, "FMO"), (12, "KCC")):
                 self._mostrar_componente(idx, prefixo, componentes.get(prefixo) or [])
+
+    def _abrir_desenho(self):
+        if self._popup_desenho is not None or not self._codigo_desenho:
+            return
+        if platform != "android":
+            self._popup_referencia("Desenho", "Visualização de PDF disponível no Android.")
+            return
+        from urllib.parse import quote
+        import tempfile
+        import shutil
+        from kivy.uix.image import Image as KivyImage
+        from kivy.core.image import Image as CoreImage
+        from io import BytesIO
+
+        app = App.get_running_app()
+        codigo = re.sub(r"[-.]", ".", self._codigo_desenho.strip().upper())
+        if not re.fullmatch(r"[A-Z0-9]+(?:\.[A-Z0-9]+)*", codigo) or codigo[:3] not in {"CBI","CEN","CES","CIB","CJV","CLI","CMD","CMT","CRS","CTK","CUS","CVD"}:
+            self._popup_referencia("Desenho", "Código fora das famílias disponíveis.")
+            return
+        box = BoxLayout(orientation="vertical", padding=dp(10), spacing=dp(8))
+        msg = Label(text="Autenticação da biblioteca técnica", size_hint_y=None, height=dp(55), halign="center", valign="middle")
+        msg.bind(size=lambda w, v: setattr(w, "text_size", v))
+        box.add_widget(msg)
+        area = BoxLayout(orientation="vertical", spacing=dp(8))
+        box.add_widget(area)
+        fechar = StyledButton("Voltar ao checklist", primary=False, size_hint_y=None, height=dp(48))
+        box.add_widget(fechar)
+        popup = Popup(title="Desenho - " + codigo, content=box, size_hint=(0.98, 0.98), auto_dismiss=False)
+        self._popup_desenho = popup
+        state = {"closed": False, "busy": False, "page": 0, "count": 0, "dir": None, "revision": ""}
+        def fechar_popup(*_):
+            popup.dismiss()
+        fechar.bind(on_release=fechar_popup)
+        def limpar():
+            if state["dir"]:
+                shutil.rmtree(state["dir"], ignore_errors=True)
+                state["dir"] = None
+        def saiu(*_):
+            state["closed"] = True
+            self._popup_desenho = None
+            if not state["busy"]:
+                limpar()
+        popup.bind(on_dismiss=saiu)
+
+        def mostrar_login(aviso="Entre com sua conta autorizada da biblioteca."):
+            if state["closed"]:
+                return
+            area.clear_widgets()
+            msg.text = aviso
+            email = TextInput(hint_text="E-mail da biblioteca", multiline=False, size_hint_y=None, height=dp(48))
+            senha = TextInput(hint_text="Senha", password=True, multiline=False, size_hint_y=None, height=dp(48))
+            area.add_widget(email)
+            area.add_widget(senha)
+            entrar = StyledButton("Entrar e consultar")
+            area.add_widget(entrar)
+            area.add_widget(Label())
+            def autenticar(*_):
+                if state["busy"] or not email.text.strip() or not senha.text:
+                    return
+                e, p = email.text.strip(), senha.text
+                senha.text = ""
+                state["busy"] = True
+                entrar.disabled = True
+                msg.text = "Autenticando..."
+                def worker():
+                    token = None
+                    try:
+                        with requests.post(SUPABASE_URL + "/auth/v1/token", params={"grant_type":"password"}, headers={"apikey":SUPABASE_KEY}, json={"email":e,"password":p}, timeout=20, allow_redirects=False) as resp:
+                            if resp.status_code == 200:
+                                token = resp.json().get("access_token")
+                    except Exception:
+                        pass
+                    def terminou(dt):
+                        state["busy"] = False
+                        if state["closed"]:
+                            limpar()
+                            return
+                        if not token:
+                            mostrar_login("Não foi possível autenticar. Confira a conta e a conexão.")
+                            return
+                        app._biblioteca_token = token
+                        baixar(token)
+                    Clock.schedule_once(terminou, 0)
+                threading.Thread(target=worker, daemon=True).start()
+            entrar.bind(on_release=autenticar)
+
+        def baixar(token):
+            if state["closed"] or state["busy"]:
+                return
+            state["busy"] = True
+            area.clear_widgets()
+            msg.text = "Consultando revisão no Supabase..."
+            area.add_widget(Label(text="Carregando desenho...", color=TEXT_LIGHT))
+            def worker():
+                erro = None
+                try:
+                    headers = {"apikey": SUPABASE_KEY, "Authorization": "Bearer " + token}
+                    with requests.get(SUPABASE_URL + "/rest/v1/desenhos_tecnicos", params={"select":"codigo_produto,caminho_storage,revisao,hash_sha256,tamanho_bytes","codigo_produto":"eq."+codigo,"limit":2}, headers=headers, timeout=20, allow_redirects=False) as resp:
+                        if resp.status_code in (401,403):
+                            raise PermissionError()
+                        resp.raise_for_status()
+                        rows = resp.json()
+                    if len(rows) != 1:
+                        raise ValueError("Desenho não encontrado na biblioteca autorizada.")
+                    row = rows[0]
+                    caminho = codigo[:3] + "/" + codigo + ".pdf"
+                    if row.get("caminho_storage") != caminho:
+                        raise ValueError("Caminho do desenho inconsistente.")
+                    tamanho = int(row["tamanho_bytes"])
+                    if tamanho <= 0 or tamanho > 50*1024*1024:
+                        raise ValueError("Tamanho do PDF fora do limite.")
+                    state["dir"] = tempfile.mkdtemp(prefix="desenho_", dir=app.user_data_dir)
+                    arquivo = Path(state["dir"]) / "desenho.pdf"
+                    sha = hashlib.sha256()
+                    total = 0
+                    with requests.get(SUPABASE_URL + "/storage/v1/object/authenticated/desenhos-tecnicos/" + quote(caminho, safe="/"), headers=headers, timeout=(10,90), stream=True, allow_redirects=False) as resp:
+                        if resp.status_code in (401,403):
+                            raise PermissionError()
+                        resp.raise_for_status()
+                        with arquivo.open("wb") as f:
+                            for chunk in resp.iter_content(65536):
+                                if state["closed"]:
+                                    raise RuntimeError()
+                                total += len(chunk)
+                                if total > tamanho:
+                                    raise ValueError("PDF alterado durante a sincronização. Tente novamente.")
+                                sha.update(chunk)
+                                f.write(chunk)
+                    if total != tamanho or sha.hexdigest() != row["hash_sha256"]:
+                        raise ValueError("PDF ainda não corresponde à revisão do índice. Tente novamente.")
+                    with arquivo.open("rb") as f:
+                        if f.read(5) != b"%PDF-":
+                            raise ValueError("Arquivo inválido.")
+                    state["revision"] = "Sem revisão no nome" if row["revisao"] is None else "REV " + str(row["revisao"]).zfill(2)
+                except PermissionError:
+                    erro = "auth"
+                except ValueError as exc:
+                    erro = str(exc)
+                except Exception:
+                    erro = "Falha ao consultar ou baixar o PDF."
+                def terminou(dt):
+                    state["busy"] = False
+                    if state["closed"]:
+                        limpar()
+                        return
+                    if erro:
+                        limpar()
+                        if erro == "auth":
+                            app._biblioteca_token = ""
+                            mostrar_login("Sessão expirada ou acesso não autorizado.")
+                        else:
+                            area.clear_widgets()
+                            msg.text = erro
+                        return
+                    montar_visualizador()
+                Clock.schedule_once(terminou, 0)
+            threading.Thread(target=worker, daemon=True).start()
+
+        def montar_visualizador():
+            area.clear_widgets()
+            nav = BoxLayout(size_hint_y=None, height=dp(44), spacing=dp(5))
+            anterior = StyledButton("Anterior")
+            proxima = StyledButton("Próxima")
+            menos = StyledButton("-")
+            mais = StyledButton("+")
+            for b in (anterior, proxima, menos, mais):
+                nav.add_widget(b)
+            area.add_widget(nav)
+            sc = ScrollView(do_scroll_x=True, do_scroll_y=True)
+            imagem = KivyImage(size_hint=(None,None), allow_stretch=True, keep_ratio=True)
+            sc.add_widget(imagem)
+            area.add_widget(sc)
+            zoom = [1.0]
+            def ajustar(*_):
+                if imagem.texture:
+                    w = max(dp(100), sc.width) * zoom[0]
+                    imagem.size = (w, w * imagem.texture.height / imagem.texture.width)
+            sc.bind(size=ajustar)
+            def ampliar(delta):
+                zoom[0] = max(1.0, min(4.0, zoom[0] + delta))
+                ajustar()
+            menos.bind(on_release=lambda *_: ampliar(-0.5))
+            mais.bind(on_release=lambda *_: ampliar(0.5))
+            def render(pagina):
+                if state["closed"] or state["busy"] or pagina < 0 or (state["count"] and pagina >= state["count"]):
+                    return
+                state["busy"] = True
+                anterior.disabled = proxima.disabled = True
+                msg.text = "Renderizando página..."
+                def worker():
+                    raw = None
+                    count = 0
+                    descriptor = renderer = page = bitmap = output = None
+                    try:
+                        from jnius import autoclass
+                        File = autoclass("java.io.File")
+                        PFD = autoclass("android.os.ParcelFileDescriptor")
+                        Renderer = autoclass("android.graphics.pdf.PdfRenderer")
+                        Bitmap = autoclass("android.graphics.Bitmap")
+                        Config = autoclass("android.graphics.Bitmap$Config")
+                        Format = autoclass("android.graphics.Bitmap$CompressFormat")
+                        Stream = autoclass("java.io.FileOutputStream")
+                        arquivo = str(Path(state["dir"]) / "desenho.pdf")
+                        png = str(Path(state["dir"]) / "pagina.png")
+                        descriptor = PFD.open(File(arquivo), PFD.MODE_READ_ONLY)
+                        renderer = Renderer(descriptor)
+                        count = renderer.getPageCount()
+                        page = renderer.openPage(pagina)
+                        escala = min(2400.0 / max(page.getWidth(), page.getHeight()), 4.0)
+                        bitmap = Bitmap.createBitmap(max(1,int(page.getWidth()*escala)), max(1,int(page.getHeight()*escala)), Config.ARGB_8888)
+                        bitmap.eraseColor(-1)
+                        page.render(bitmap, None, None, 1)
+                        output = Stream(png)
+                        if not bitmap.compress(Format.PNG, 100, output):
+                            raise RuntimeError()
+                        output.close()
+                        output = None
+                        raw = Path(png).read_bytes()
+                    except Exception:
+                        raw = None
+                    finally:
+                        for obj in (output,page,renderer):
+                            if obj is not None:
+                                try: obj.close()
+                                except Exception: pass
+                        if renderer is None and descriptor is not None:
+                            try: descriptor.close()
+                            except Exception: pass
+                        if bitmap is not None:
+                            try: bitmap.recycle()
+                            except Exception: pass
+                    def terminou(dt):
+                        state["busy"] = False
+                        if state["closed"]:
+                            limpar()
+                            return
+                        if raw is None:
+                            msg.text = "Não foi possível renderizar a página do PDF."
+                            anterior.disabled = state["page"] <= 0
+                            proxima.disabled = not state["count"] or state["page"] >= state["count"]-1
+                            return
+                        try:
+                            imagem.texture = CoreImage(BytesIO(raw), ext="png").texture
+                            state["page"], state["count"] = pagina, count
+                            msg.text = state["revision"] + " | Página " + str(pagina+1) + "/" + str(count)
+                            ajustar()
+                            sc.scroll_y = 1
+                            sc.scroll_x = 0
+                        except Exception:
+                            msg.text = "Falha ao exibir a página."
+                        anterior.disabled = state["page"] <= 0
+                        proxima.disabled = state["page"] >= state["count"]-1
+                    Clock.schedule_once(terminou, 0)
+                threading.Thread(target=worker, daemon=True).start()
+            anterior.bind(on_release=lambda *_: render(state["page"]-1))
+            proxima.bind(on_release=lambda *_: render(state["page"]+1))
+            render(0)
+
+        popup.open()
+        token = getattr(app, "_biblioteca_token", "")
+        if token:
+            baixar(token)
+        else:
+            mostrar_login()
 
     def _mostrar_componente(self, idx, prefixo, componentes):
         card = self.question_cards.get(idx)
@@ -4899,6 +5176,7 @@ class RetrabalhoScreen(BaseScreen):
         app.usuario = ""
         app.totvs_user = ""
         app.totvs_pass = ""
+        app._biblioteca_token = ""
         self.manager.current = "login"
 
     def set_status(self, texto):
@@ -5163,6 +5441,7 @@ class ChecklistRevisaoApp(App):
         self.usuario = ""
         self.totvs_user = ""
         self.totvs_pass = ""
+        self._biblioteca_token = ""
         self.register_activity()
         if self.sm:
             login = self.sm.get_screen("login")
