@@ -3391,7 +3391,7 @@ class QuestionCard(Card):
             lbl.text = f"{idx}. {titulos[idx]}"
             lbl.bind(size=lambda w, v: setattr(w, "text_size", (max(1, v[0]), None)))
             lbl.bind(texture_size=lambda w, v: setattr(w, "height", max(dp(48), v[1] + dp(6))))
-            self.buttons = {"✅": StatusSelectButton("SIM", "✅", SUCCESS), "❌": StatusSelectButton("NÃO", "❌", ERROR)}
+            self.buttons = {"✅": StatusSelectButton("CONFORME", "✅", SUCCESS), "❌": StatusSelectButton("NÃO CONF.", "❌", ERROR), "🟡": StatusSelectButton("N/A", "🟡", WARNING)}
             self.buttons["✅"].disabled = True
             for emoji, button in self.buttons.items():
                 button.bind(on_release=lambda inst, e=emoji: self.select(e))
@@ -4375,7 +4375,7 @@ class ChecklistScreen(BaseScreen):
             return
         validos = [c for c in componentes if isinstance(c, dict) and str(c.get("codigo") or "").strip() and str(c.get("descricao") or "").strip()]
         if not validos or len(validos) != len(componentes):
-            card.referencia_lbl.text = "Estrutura: " + prefixo + " não localizado ou cadastro incompleto. Não é possível confirmar SIM."
+            card.referencia_lbl.text = "Estrutura: " + prefixo + " não localizado ou cadastro incompleto. Não é possível marcar CONFORME."
             card.referencia_disponivel = False
             card.buttons["✅"].disabled = True
             return
@@ -4774,7 +4774,7 @@ class ChecklistScreen(BaseScreen):
         if tipo == "MOLA":
             sem_referencia = [idx for idx in (4, 5, 12) if self.respostas.get(idx) == "✅" and not self.question_cards[idx].referencia_disponivel]
             if sem_referencia:
-                self.set_status("⚠️ Aguarde a referência da estrutura antes de confirmar SIM.")
+                self.set_status("⚠️ Aguarde a referência da estrutura antes de marcar CONFORME.")
                 return
             faltam_obs = [idx for idx in ITENS_OBS_OBRIGATORIA_MOLA if idx not in (4, 5, 12) and not normalizar_texto(complementos.get(idx, ""))]
             if faltam_obs:
