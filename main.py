@@ -4582,6 +4582,8 @@ class ChecklistScreen(BaseScreen):
                 def worker():
                     raw = None
                     count = 0
+                    erro_render = ""
+                    etapa = "Inicialização Android"
                     descriptor = renderer = page = bitmap = output = None
                     try:
                         from jnius import autoclass
@@ -4594,22 +4596,36 @@ class ChecklistScreen(BaseScreen):
                         Stream = autoclass("java.io.FileOutputStream")
                         arquivo = str(Path(state["dir"]) / "desenho.pdf")
                         png = str(Path(state["dir"]) / "pagina.png")
+                        etapa = "Abrir arquivo PDF"
                         descriptor = PFD.open(File(arquivo), PFD.MODE_READ_ONLY)
+                        etapa = "Inicializar PdfRenderer"
                         renderer = Renderer(descriptor)
                         count = renderer.getPageCount()
+                        etapa = "Abrir página"
                         page = renderer.openPage(pagina)
-                        escala = min(2400.0 / max(page.getWidth(), page.getHeight()), 4.0)
+                        etapa = "Criar bitmap"
+                        escala = min(1800.0 / max(page.getWidth(), page.getHeight()), 4.0)
                         bitmap = Bitmap.createBitmap(max(1,int(page.getWidth()*escala)), max(1,int(page.getHeight()*escala)), Config.ARGB_8888)
                         bitmap.eraseColor(-1)
-                        page.render(bitmap, None, None, 1)
+                        etapa = "Renderizar página"
+                        Matrix = autoclass("android.graphics.Matrix")
+                        Rect = autoclass("android.graphics.Rect")
+                        matriz = Matrix()
+                        matriz.setScale(float(bitmap.getWidth()) / page.getWidth(), float(bitmap.getHeight()) / page.getHeight())
+                        destino = Rect(0, 0, bitmap.getWidth(), bitmap.getHeight())
+                        page.render(bitmap, destino, matriz, 1)
+                        etapa = "Converter imagem PNG"
                         output = Stream(png)
                         if not bitmap.compress(Format.PNG, 100, output):
                             raise RuntimeError()
                         output.close()
                         output = None
                         raw = Path(png).read_bytes()
-                    except Exception:
+                    except Exception as exc:
                         raw = None
+                        erro_render = etapa + ": " + str(exc)
+                        from kivy.logger import Logger
+                        Logger.exception("Desenho: falha na renderização")
                     finally:
                         for obj in (output,page,renderer):
                             if obj is not None:
@@ -4627,13 +4643,15 @@ class ChecklistScreen(BaseScreen):
                             limpar()
                             return
                         if raw is None:
-                            msg.text = "Não foi possível renderizar a página do PDF."
+                            msg.text = "Falha ao renderizar PDF. " + erro_render[:220]
+                            msg.height = dp(110)
                             anterior.disabled = state["page"] <= 0
                             proxima.disabled = not state["count"] or state["page"] >= state["count"]-1
                             return
                         try:
                             imagem.texture = CoreImage(BytesIO(raw), ext="png").texture
                             state["page"], state["count"] = pagina, count
+                            msg.height = dp(55)
                             msg.text = state["revision"] + " | Página " + str(pagina+1) + "/" + str(count)
                             ajustar()
                             sc.scroll_y = 1
