@@ -3379,10 +3379,30 @@ class QuestionCard(Card):
         self.tipo_producao = _normaliza_codigo(tipo_producao).upper()
         self.on_change = on_change
         self.complement_widget = None
+        self.confirmacao_estrutura = self.tipo_producao == "MOLA" and idx in (4, 5, 12)
+        self.referencia_completa = ""
+        self.referencia_disponivel = False
         lbl = Label(text=f"{idx}. {pergunta}", color=TEXT_DARK, bold=True, halign="left", valign="top", size_hint_y=None, height=dp(48))
         lbl.bind(size=lambda inst, val: setattr(inst, "text_size", val))
         self.add_widget(lbl)
         row = BoxLayout(orientation="horizontal", spacing=dp(8), size_hint_y=None, height=dp(44))
+        if self.confirmacao_estrutura:
+            titulos = {4: "Grampo montado conforme a estrutura?", 5: "Feixe de mola montado conforme a estrutura?", 12: "Sistema de freio montado conforme a estrutura?"}
+            lbl.text = f"{idx}. {titulos[idx]}"
+            lbl.bind(size=lambda w, v: setattr(w, "text_size", (max(1, v[0]), None)))
+            lbl.bind(texture_size=lambda w, v: setattr(w, "height", max(dp(48), v[1] + dp(6))))
+            self.buttons = {"✅": StatusSelectButton("SIM", "✅", SUCCESS), "❌": StatusSelectButton("NÃO", "❌", ERROR)}
+            self.buttons["✅"].disabled = True
+            for emoji, button in self.buttons.items():
+                button.bind(on_release=lambda inst, e=emoji: self.select(e))
+                row.add_widget(button)
+            self.referencia_lbl = Label(text="Aguardando referência da estrutura...", color=TEXT_DARK, font_size="14sp", size_hint_y=None, height=dp(32), halign="left", valign="top")
+            self.referencia_lbl.bind(width=lambda w, v: setattr(w, "text_size", (max(1, v), None)))
+            self.referencia_lbl.bind(texture_size=lambda w, v: setattr(w, "height", max(dp(32), v[1] + dp(6))))
+            self.add_widget(self.referencia_lbl)
+            self.add_widget(row)
+            self.bind(minimum_height=self.setter("height"))
+            return
         self.buttons = {"✅": StatusSelectButton("CONFORME", "✅", SUCCESS), "❌": StatusSelectButton("NÃO CONF.", "❌", ERROR), "🟡": StatusSelectButton("N/A", "🟡", WARNING)}
         self.buttons["✅"].bind(on_release=lambda *_: self.select("✅"))
         self.buttons["❌"].bind(on_release=lambda *_: self.select("❌"))
@@ -3416,6 +3436,8 @@ class QuestionCard(Card):
         if callable(self.on_change):
             self.on_change(self.idx, emoji)
     def get_complemento(self):
+        if self.confirmacao_estrutura:
+            return self.referencia_completa or "Referência da estrutura não verificada"
         if not self.complement_widget:
             return ""
         return normalizar_texto(self.complement_widget.text)
@@ -4218,20 +4240,16 @@ class ChecklistScreen(BaseScreen):
         self.lbl_produto.bind(texture_size=lambda w, v: setattr(w, "height", max(dp(26), v[1] + dp(4))))
         self.lbl_descricao = Label(text="", color=TEXT_DARK, font_size="14sp", size_hint_y=None, height=dp(30), halign="left", valign="middle")
         self.lbl_descricao.bind(width=lambda w, v: setattr(w, "text_size", (v, None)))
-        self.lbl_descricao.shorten = True
-        self.lbl_descricao.shorten_from = "right"
-        self.lbl_descricao.height = dp(42)
-        self.lbl_descricao.bind(size=lambda w, v: setattr(w, "text_size", v))
+        self.lbl_descricao.shorten = False
+        self.lbl_descricao.bind(texture_size=lambda w, v: setattr(w, "height", max(dp(30), v[1] + dp(8))))
         self._descricao_produto_completa = ""
         btn_detalhes = StyledButton("Ver descrição completa", primary=False, size_hint_y=None, height=dp(32))
         btn_detalhes.bind(on_release=lambda *_: self._popup_referencia("Descrição do produto", self._descricao_produto_completa or "Não identificada."))
         self.lbl_invertido = Label(text="", color=ERROR, bold=True, font_size="30sp", size_hint_y=None, height=0, opacity=0)
         produto_card.add_widget(self.lbl_produto)
         produto_card.add_widget(self.lbl_descricao)
-        produto_card.add_widget(btn_detalhes)
         produto_card.add_widget(self.lbl_invertido)
         self.produto_card = produto_card
-        outer.add_widget(produto_card)
         legenda = Card(orientation="vertical", padding=dp(10), spacing=dp(4), size_hint_y=None, height=dp(72))
         outer.add_widget(legenda)
         self.status = StatusBox(text="Checklist CONFORME fecha como OK-REVISADO. Depois use APONTAR na lista.")
@@ -4247,14 +4265,8 @@ class ChecklistScreen(BaseScreen):
         self.montar_checklist()
         item = App.get_running_app().item_atual or {}
         mola = is_mola(item.get("tipo_producao"))
-        self.produto_card.opacity = 1 if mola else 0
         if mola:
-            if self.produto_card.parent is None:
-                outer = self.children[0]
-                outer.add_widget(self.produto_card, index=len(outer.children)-1)
             self._consultar_produto(normalizar_op_totvs(item.get("op")))
-        elif self.produto_card.parent is not None:
-            self.produto_card.parent.remove_widget(self.produto_card)
 
     def on_pre_leave(self, *args):
         self._consulta_geracao += 1
@@ -4348,9 +4360,9 @@ class ChecklistScreen(BaseScreen):
             if dados.get("estrutura_status") != "sincronizado":
                 for idx in (4, 5, 12):
                     card = self.question_cards.get(idx)
-                    if card and hasattr(card, "referencia_btn"):
-                        card.referencia_btn.text = "Estrutura: aguardando sincronização"
-                        card.referencia_btn.disabled = True
+                    if card and hasattr(card, "referencia_lbl"):
+                        card.referencia_lbl.text = "Estrutura: aguardando sincronização"
+                        card.buttons["✅"].disabled = True
                 self._retry_produto = Clock.schedule_once(lambda dt: self._consultar_produto(op) if geracao == self._consulta_geracao else None, 15)
                 return
             componentes = dados.get("componentes") or {}
@@ -4358,45 +4370,20 @@ class ChecklistScreen(BaseScreen):
                 self._mostrar_componente(idx, prefixo, componentes.get(prefixo) or [])
 
     def _mostrar_componente(self, idx, prefixo, componentes):
-        qcard = self.question_cards.get(idx)
-        if not qcard or not hasattr(qcard, "referencia_btn"):
+        card = self.question_cards.get(idx)
+        if not card or not hasattr(card, "referencia_lbl"):
             return
-        btn = qcard.referencia_btn
-        if not componentes:
-            btn.text = "Estrutura: " + prefixo + " não encontrado"
-            btn.disabled = True
+        validos = [c for c in componentes if isinstance(c, dict) and str(c.get("codigo") or "").strip() and str(c.get("descricao") or "").strip()]
+        if not validos or len(validos) != len(componentes):
+            card.referencia_lbl.text = "Estrutura: " + prefixo + " não localizado ou cadastro incompleto. Não é possível confirmar SIM."
+            card.referencia_disponivel = False
+            card.buttons["✅"].disabled = True
             return
-        texto = "\n\n".join(str(c.get("codigo", "")) + "\n" + str(c.get("descricao", "")) + "\nNível: " + str(c.get("nivel", "-")) for c in componentes)
-        usar = None
-        if len(componentes) == 1:
-            c = componentes[0]
-            codigo = str(c.get("codigo", ""))
-            descricao = str(c.get("descricao", ""))
-            resumo = " ".join(descricao.split())
-            if len(resumo) > 48:
-                resumo = resumo[:45].rstrip() + "..."
-            btn.text = codigo + " | " + resumo
-            valor = codigo + " - " + descricao
-            if idx == 12:
-                import unicodedata
-                d = unicodedata.normalize("NFKD", descricao.upper())
-                d = "".join(ch for ch in d if not unicodedata.combining(ch))
-                spring = bool(re.search(r"\bSPRINGS?\b", d))
-                cuica = bool(re.search(r"\bCUICAS?\b", d))
-                manual = bool(re.search(r"\bMANUAL\b", d))
-                valor = ("Spring" if spring else "Cuíca") + (" Manual" if manual else "") if spring != cuica else ""
-                if not valor:
-                    texto += "\n\nSistema não identificado com segurança. Selecione a opção manualmente."
-            if valor:
-                def aplicar():
-                    if qcard.complement_widget is not None:
-                        qcard.complement_widget.text = valor
-                usar = aplicar
-        else:
-            btn.text = "Estrutura: " + str(len(componentes)) + " componentes " + prefixo + "  |  Ver"
-            texto += "\n\nMais de um componente encontrado. Confira a estrutura e informe o complemento manualmente."
-        btn.disabled = False
-        btn.bind(on_release=lambda *_: self._popup_referencia("Referência TOTVS - " + prefixo, texto, usar))
+        texto = "\n\n".join(str(c["codigo"]).strip() + "\n" + str(c["descricao"]).strip() for c in validos)
+        card.referencia_completa = texto
+        card.referencia_lbl.text = "Previsto na estrutura:\n" + texto
+        card.referencia_disponivel = True
+        card.buttons["✅"].disabled = False
 
     def set_status(self, texto):
         self.status.text = texto
@@ -4414,6 +4401,8 @@ class ChecklistScreen(BaseScreen):
         tipo = _normaliza_codigo(item.get("tipo_producao")).upper()
         self.lbl_info.text = f"Série: {numero_serie} | OP: {op or '-'} | Tipo: {tipo or '-'}"
         self.content.clear_widgets()
+        if is_mola(tipo):
+            self.content.add_widget(self.produto_card)
         self.question_cards = {}
         self.respostas = {}
         self.rastreio_esq_input = None
@@ -4453,15 +4442,6 @@ class ChecklistScreen(BaseScreen):
         for idx, pergunta in enumerate(perguntas, start=1):
             qcard = QuestionCard(idx, pergunta, on_change=self._on_resposta_change, tipo_producao=tipo)
             self.question_cards[idx] = qcard
-            if is_mola(tipo) and idx in (4, 5, 12):
-                qcard.referencia_btn = StyledButton("Estrutura: aguardando integração", primary=False, size_hint_y=None, height=dp(36))
-                qcard.referencia_btn.disabled = True
-                qcard.referencia_btn.font_size = "13sp"
-                qcard.referencia_btn.shorten = True
-                qcard.referencia_btn.shorten_from = "right"
-                qcard.referencia_btn.bind(size=lambda w, v: setattr(w, "text_size", (max(1, v[0] - dp(16)), v[1])))
-                qcard.add_widget(qcard.referencia_btn, index=2)
-                qcard.height += dp(44)
             self.content.add_widget(qcard)
 
         self.foto_local_path = ""
@@ -4792,10 +4772,11 @@ class ChecklistScreen(BaseScreen):
                 self.set_status("⚠️ Informe numericamente a medida do BSAP encontrada.")
                 return
         if tipo == "MOLA":
-            if not normalizar_texto(complementos.get(ITEM_MOLA_SISTEMA_FREIO_IDX, "")):
-                self.set_status("⚠️ Selecione o sistema de freio que a etiqueta pede.")
+            sem_referencia = [idx for idx in (4, 5, 12) if self.respostas.get(idx) == "✅" and not self.question_cards[idx].referencia_disponivel]
+            if sem_referencia:
+                self.set_status("⚠️ Aguarde a referência da estrutura antes de confirmar SIM.")
                 return
-            faltam_obs = [idx for idx in ITENS_OBS_OBRIGATORIA_MOLA if not normalizar_texto(complementos.get(idx, ""))]
+            faltam_obs = [idx for idx in ITENS_OBS_OBRIGATORIA_MOLA if idx not in (4, 5, 12) and not normalizar_texto(complementos.get(idx, ""))]
             if faltam_obs:
                 keys = item_keys_por_tipo(tipo)
                 nomes = ", ".join(keys.get(i, str(i)) for i in faltam_obs)
