@@ -753,6 +753,66 @@ def gerar_pdf_checklist_local(item_apontamento, respostas, complementos, usuario
 
     y += 34
 
+    # Torques da montagem: somente medições efetivamente registradas.
+    # A consulta usa o ID, a OP e a série do checklist, sem reaproveitar dados de outra peça.
+    if is_mola(tipo):
+        rows_torque = supabase_get("apontamentos_mola", {
+            "select": "id,numero_serie,op,dados_torque,torque_realizado_em",
+            "id": f"eq.{item_apontamento.get('id')}", "limit": "2"})
+        if (len(rows_torque) != 1
+                or _normaliza_codigo(rows_torque[0].get("numero_serie")) != numero_serie
+                or normalizar_op_totvs(rows_torque[0].get("op")) != op):
+            raise RuntimeError("Não foi possível validar os dados de torque da peça para o PDF.")
+        registro = rows_torque[0]
+        dados_torque = registro.get("dados_torque")
+        pontos = dados_torque.get("pontos", {}) if isinstance(dados_torque, dict) else {}
+        medidos = []
+        if isinstance(pontos, dict):
+            for nome, ponto in sorted(pontos.items()):
+                if not isinstance(ponto, dict):
+                    continue
+                valor = ponto.get("torque")
+                if valor is None or isinstance(valor, bool) or not str(valor).strip():
+                    continue
+                try:
+                    numero = float(str(valor).replace(",", "."))
+                    if not __import__("math").isfinite(numero):
+                        continue
+                except (TypeError, ValueError):
+                    continue
+                medidos.append((nome, ponto))
+        if medidos:
+            tw = [120, 250, 220, 250, 260]
+            tx = [margem]
+            for largura in tw[:-1]:
+                tx.append(tx[-1]+largura)
+            def cab_torque(draw, y):
+                draw.text((margem,y), "TORQUES REGISTRADOS NA MONTAGEM", font=font_head, fill=text_color)
+                y += 34
+                if registro.get("torque_realizado_em"):
+                    draw.text((margem,y), _limpar_texto_pdf("Registro: "+_fmt_data_local(registro["torque_realizado_em"])), font=font_small, fill=text_color)
+                    y += 30
+                draw.rectangle((margem,y,W-margem,y+42),fill=header_blue)
+                for x, titulo in zip(tx, ("Ponto","Torque registrado","Pset","Angulo","Status registrado")):
+                    draw.text((x+8,y+12),titulo,font=font_small,fill="white")
+                return y+42
+            if y+170>H-150:
+                img,draw,y=nova_pagina(com_cabecalho=True)
+            y=cab_torque(draw,y)
+            for nome,ponto in medidos:
+                valores=[nome,ponto.get("torque"),ponto.get("pset"),ponto.get("angulo"),ponto.get("status")]
+                valores=[str(v) if v is not None and str(v).strip() else "-" for v in valores]
+                altura=max(46,max(_medir_texto_quebrado(draw,v,font_small,w-16,line_spacing=3)[0]+16 for v,w in zip(valores,tw)))
+                if y+altura>H-150:
+                    img,draw,y=nova_pagina(com_cabecalho=True)
+                    y=cab_torque(draw,y)
+                draw.rectangle((margem,y,W-margem,y+altura),fill="white",outline=border)
+                for x,w,v in zip(tx,tw,valores):
+                    draw.line((x,y,x,y+altura),fill=border,width=1)
+                    _draw_text_box(draw,(x+8,y+8),v,font_small,fill=text_color,max_width=w-16,line_spacing=3)
+                y+=altura
+            y+=30
+
     # Foto
     if y + 80 > H - margem:
         img, draw, y = nova_pagina(com_cabecalho=True)
