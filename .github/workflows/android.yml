@@ -71,9 +71,47 @@ jobs:
           ln -s "$SDK_DIR/cmdline-tools/latest" "$SDK_DIR/tools"
           sed -i '/^android.accept_sdk_license =/a android.skip_update = True' buildozer.spec
 
+      - name: Validate Python source
+        run: python -m py_compile main.py
+
+      - name: Configure Gradle Maven Central endpoint
+        run: |
+          mkdir -p "$HOME/.gradle/init.d"
+          cat > "$HOME/.gradle/init.d/maven-central.gradle" <<'EOF'
+          import org.gradle.api.artifacts.repositories.MavenArtifactRepository
+          def configureRepositories = { repositories ->
+              repositories.all { repo ->
+                  if (repo instanceof MavenArtifactRepository) {
+                      def host = repo.url?.host
+                      if (host == 'jcenter.bintray.com' || host == 'repo1.maven.org') {
+                          repo.url = uri('https://repo.maven.apache.org/maven2/')
+                      }
+                  }
+              }
+          }
+          gradle.beforeProject { project ->
+              configureRepositories(project.buildscript.repositories)
+              configureRepositories(project.repositories)
+          }
+          gradle.settingsEvaluated { settings ->
+              configureRepositories(settings.pluginManagement.repositories)
+              if (settings.hasProperty('dependencyResolutionManagement')) {
+                  configureRepositories(settings.dependencyResolutionManagement.repositories)
+              }
+          }
+          EOF
+
       - name: Build APK
         run: |
-          buildozer android debug
+          for attempt in 1 2 3; do
+            if buildozer android debug; then
+              exit 0
+            fi
+            if [ "$attempt" -lt 3 ]; then
+              sleep $((attempt * 30))
+            fi
+          done
+          exit 1
 
       - name: Upload APK
         uses: actions/upload-artifact@v4
