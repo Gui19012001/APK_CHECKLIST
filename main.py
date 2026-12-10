@@ -4252,6 +4252,17 @@ class ChecklistScreen(BaseScreen):
         produto_card.add_widget(self.lbl_produto)
         produto_card.add_widget(self.lbl_descricao)
         produto_card.add_widget(self.lbl_invertido)
+        self.lbl_montagem = Label(text="", color=TEXT_MUTED, bold=True, font_size="17sp", size_hint_y=None, height=dp(42), halign="left", valign="middle")
+        self.lbl_montagem.bind(width=lambda w,v: setattr(w,"text_size",(max(1,v),None)))
+        self.lbl_montagem.bind(texture_size=lambda w,v: setattr(w,"height",max(dp(42),v[1]+dp(10))))
+        produto_card.add_widget(self.lbl_montagem)
+        self.btn_montagem = StyledButton("VER AUTOCONTROLE E TORQUES", primary=False, size_hint_y=None, height=dp(44))
+        self.btn_montagem.bind(on_release=lambda *_: self._popup_referencia("Registros da montagem", self._montagem_detalhes))
+        btn_atualizar_montagem = StyledButton("Atualizar registros da montagem", primary=False, size_hint_y=None, height=dp(36))
+        btn_atualizar_montagem.bind(on_release=lambda *_: self._consultar_montagem())
+        produto_card.add_widget(btn_atualizar_montagem)
+        produto_card.add_widget(self.btn_montagem)
+        self._montagem_detalhes = "Aguardando consulta."
         self.btn_desenho = StyledButton("CONSULTAR DESENHO", size_hint_y=None, height=dp(44))
         self.btn_desenho.disabled = True
         self.btn_desenho.bind(on_release=lambda *_: self._abrir_desenho())
@@ -4276,6 +4287,7 @@ class ChecklistScreen(BaseScreen):
         mola = is_mola(item.get("tipo_producao"))
         if mola:
             self._consultar_produto(normalizar_op_totvs(item.get("op")))
+            self._consultar_montagem()
 
     def on_pre_leave(self, *args):
         if self._popup_desenho is not None:
@@ -4285,6 +4297,55 @@ class ChecklistScreen(BaseScreen):
             self._retry_produto.cancel()
             self._retry_produto = None
         self._parar_alerta_produto()
+
+    def _consultar_montagem(self):
+        item = dict(App.get_running_app().item_atual or {})
+        serie = _normaliza_codigo(item.get("numero_serie"))
+        op = normalizar_op_totvs(item.get("op"))
+        ident = item.get("id")
+        self.lbl_montagem.text = "MONTAGEM: consultando..."
+        self.lbl_montagem.color = TEXT_MUTED
+        self._montagem_detalhes = "Aguardando consulta."
+        def worker():
+            try:
+                rows = supabase_get("apontamentos_mola", {"select":"id,numero_serie,op,dados_torque,torque_realizado_em,dados_autocontrole,autocontrole_realizado_em", "id":f"eq.{ident}", "limit":"2"})
+                if len(rows)!=1 or _normaliza_codigo(rows[0].get("numero_serie"))!=serie or normalizar_op_totvs(rows[0].get("op"))!=op:
+                    raise ValueError("Registro divergente")
+                row=rows[0]
+                realizado = bool(row.get("autocontrole_realizado_em"))
+                erro_rpc = False
+                try:
+                    info = supabase_post("rpc/consultar_autocontrole_montagem_mola", {"p_numero_serie":serie,"p_op":op})
+                    if not isinstance(info,dict) or not isinstance(info.get("realizado"),bool):
+                        raise ValueError("Resposta inválida")
+                    realizado = realizado or info["realizado"]
+                except Exception:
+                    erro_rpc = True
+                torque = row.get("dados_torque")
+                pontos = torque.get("pontos",{}) if isinstance(torque,dict) else {}
+                if not isinstance(pontos,dict): pontos={}
+                estado = "REALIZADO" if realizado else ("NÃO VERIFICADO" if erro_rpc else "PENDENTE")
+                texto = "AUTOCONTROLE: "+estado+"\nTORQUE: "+("REGISTRADO" if pontos or row.get("torque_realizado_em") else "NÃO REGISTRADO")+" | "+str(len(pontos))+" pontos"
+                detalhes = ["OP: "+op+" | Série: "+serie, texto, "A confirmação da montagem não substitui a inspeção do QG."]
+                if row.get("autocontrole_realizado_em"): detalhes.append("Autocontrole em: "+_fmt_data_local(row["autocontrole_realizado_em"]))
+                if row.get("torque_realizado_em"): detalhes.append("Torque em: "+_fmt_data_local(row["torque_realizado_em"]))
+                for nome,p in sorted(pontos.items()):
+                    if isinstance(p,dict):
+                        detalhes.append(str(nome)+" | Torque: "+str(p.get("torque","-"))+" | Pset: "+str(p.get("pset","-"))+" | Ângulo: "+str(p.get("angulo","-"))+" | Status: "+str(p.get("status","-")))
+                cor = SUCCESS if realizado else WARNING
+            except Exception:
+                texto="AUTOCONTROLE / TORQUE: consulta indisponível"
+                detalhes=[texto]
+                cor=WARNING
+            def mostrar(dt):
+                atual=App.get_running_app().item_atual or {}
+                if self.manager.current_screen is not self or atual.get("id")!=ident or _normaliza_codigo(atual.get("numero_serie"))!=serie or normalizar_op_totvs(atual.get("op"))!=op:
+                    return
+                self.lbl_montagem.text=texto
+                self.lbl_montagem.color=cor
+                self._montagem_detalhes="\n\n".join(detalhes)
+            Clock.schedule_once(mostrar,0)
+        threading.Thread(target=worker,daemon=True).start()
 
     def _parar_alerta_produto(self):
         if self._piscar_evento is not None:
